@@ -13,6 +13,11 @@ installed package (`PI_MODES_PKG` / the path pi itself loads) and prints one JSO
 
     {"scope": "...", "digest": "<sha256>", "path": "..."}
 
+A definition pi-modes REFUSED (a symbolic link, or a directory crossing one) is not a
+composition: the script prints `scope:null, digest:null, path:null` with the refusal in
+`error`, and that becomes an unavailable answer carrying the reason. It never substitutes
+the global base for a project delta it could not load.
+
 Read-only, by construction: the script recomputes and prints. Nothing here writes, and
 nothing repairs drift — `reconcile-mode.py` refuses propagation by design and that refusal
 is right.
@@ -190,6 +195,13 @@ def composed_digest(
         payload = json.loads(line[-1])
     except ValueError:
         return {"available": False, "reason": "digest_script_not_json"}
+    if isinstance(payload, dict) and payload.get("error"):
+        # A refusal is not "not found": pi-modes declined a definition (a symlink, or a
+        # directory crossing one), so the delta it would have contributed is absent. Keep
+        # its words — the caller reports `unverifiable` and must be able to say why, or the
+        # lane's footer looks composed while the space half was never loaded.
+        return {"available": False,
+                "reason": "composed_refused:%s" % str(payload["error"])[:400]}
     if not isinstance(payload, dict) or not payload.get("digest"):
         return {"available": False, "reason": "digest_script_no_digest"}
     answer = {
