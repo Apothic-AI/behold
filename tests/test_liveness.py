@@ -24,7 +24,7 @@ from tests.helpers import ROOT
 import sys
 sys.path.insert(0, ROOT)
 
-from behold import guard, liveness, session, util  # noqa: E402
+from behold import cli, guard, liveness, session, util  # noqa: E402
 from behold.sources import Paths, herdr  # noqa: E402
 
 
@@ -241,6 +241,14 @@ class LivenessTests(unittest.TestCase):
         self.assertEqual(lane["state"], "dead")
         self.assertFalse(lane["evidence"]["pidAlive"])
 
+    def test_dead_leader_with_live_child_is_dead(self) -> None:
+        """pidAlive is about the named pid; a live orphan does not revive the lane."""
+        os.unlink(os.path.join(self.fx.proc_root, str(self.fx.pid), "stat"))
+        lane = self._lane(self.fx.daemon())
+        self.assertEqual(lane["state"], "dead")
+        self.assertFalse(lane["evidence"]["pidAlive"])
+        self.assertEqual(lane["evidence"]["pid"], self.fx.pid)
+
     def test_idle_lane_is_idle(self) -> None:
         self.fx.status = "idle"
         self.fx.set_session(self.fx.now - 7200)
@@ -264,6 +272,24 @@ class LivenessTests(unittest.TestCase):
         self.assertAlmostEqual(lane["evidence"]["sessionAgeSeconds"], 7230, delta=2)
         self.assertEqual(lane["evidence"]["lastEntryKind"], "session_header")
         self.assertFalse(any(item.startswith("session:") for item in lane["missing"]))
+
+    def test_cli_daemon_once_exits_and_publishes(self) -> None:
+        """The CLI one-pass mode must publish and EXIT, not linger like the bug."""
+        herdr_dir = os.path.join(self.fx.root, "herdr")
+        os.makedirs(herdr_dir, exist_ok=True)
+        with open(os.path.join(herdr_dir, "snapshot.json"), "w", encoding="utf-8") as handle:
+            json.dump({"protocol": 22, "agents": [], "panes": [],
+                       "workspaces": [], "tabs": []}, handle)
+        output = os.path.join(self.fx.state_dir, "cli-liveness.json")
+        code = cli.main(
+            ["daemon", "--once", "--root", self.fx.root, "--output", output],
+            clock=lambda: self.fx.now,
+        )
+        self.assertEqual(code, 0)
+        with open(output, encoding="utf-8") as handle:
+            published = json.load(handle)
+        self.assertEqual(published["lanes"], {})
+        self.assertEqual(published["source"], "behold-daemon")
 
     def test_unmeasurable_lane_is_unknown_not_a_guess(self) -> None:
         self.fx.snapshot = lambda: herdr.Snapshot(  # type: ignore[method-assign]

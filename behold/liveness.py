@@ -648,7 +648,10 @@ class LivenessDaemon:
             evidence["pidAlive"] = False
             missing.append("process: herdr reports no foreground process")
         elif roots:
-            alive = any(proc.alive(root) for root in roots)
+            # pidAlive describes the pid named in evidence, not "some process in the
+            # tree". A dead group leader with a live orphan is a dead lane, and these
+            # two fields must never disagree.
+            alive = pid is not None and proc.alive(pid)
             evidence["pidAlive"] = alive
         else:
             alive = None

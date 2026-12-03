@@ -51,9 +51,9 @@ append an entry after landing a change. A few lines per entry, not an essay.
   at ~0. Worktree bounds are depth 3, 1500 entries, 50 ms; `.git`/`node_modules` plus generated
   stores (`target`, `.venv`, caches) are never entered. A missing value is named in `missing`, never
   treated as quiet.
-- **Tested:** 10 liveness tests (stuck after the sustained window; fresh session working; quiet
+- **Tested:** 12 liveness tests (stuck after the sustained window; fresh session working; quiet
   session + busy child working; dead pid; idle; header-only session; unknown rather than a guess;
-  atomic contract; tail parser; partial first line), plus the full Behold suite: 513 tests, OK.
+  atomic contract; tail parser; partial first line), plus the full Behold suite: 515 tests, OK.
   Live pass over 41 agent panes: first tick 430.0 ms (cold: session tails + worktree scans), steady
   tick 161.2 ms (another run: 272/265/177 ms), 6 working / 35 idle, no stuck at that moment. Example:
   w17:p1 session age 524.4 s, `lastEntryKind=tool_call`, tree CPU delta 9.76 s over 30.5 s => working
