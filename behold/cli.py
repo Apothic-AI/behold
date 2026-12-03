@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 import time
@@ -170,6 +171,35 @@ def build_parser() -> argparse.ArgumentParser:
     roster.add_argument("--deny-workspace", action="append", default=[],
                         help="additional held workspace id (never removes a default)")
     roster.add_argument("--deny-pane", action="append", default=[],
+                        help="additional reserved pane id (never removes a default)")
+
+    daemon = sub.add_parser(
+        "daemon",
+        help="publish lane liveness continuously (the one Behold process that writes)",
+        description="Publish ~/.local/state/behold/liveness.json every tick."
+                    " The roster never needs this process; --once is a single pass.")
+    daemon.add_argument("--once", action="store_true",
+                        help="run one tick, publish, print the snapshot, exit")
+    daemon.add_argument("--interval", type=float,
+                        help="seconds between ticks (default 30)")
+    daemon.add_argument("--snapshot",
+                        help="herdr snapshot JSON to read instead of a live capture")
+    daemon.add_argument("--root",
+                        help="fixture data root (herdr/, proc/, state/)")
+    daemon.add_argument("--output",
+                        help="snapshot path (default $BEHOLD_LIVENESS_PATH or "
+                             "~/.local/state/behold/liveness.json)")
+    daemon.add_argument("--proc-root", help="explicit /proc tree to read")
+    daemon.add_argument("--stuck-after", type=float,
+                        help="quiet seconds before a working lane is stuck (default 3600)")
+    daemon.add_argument("--working-window", type=float,
+                        help="activity inside this window means working (default 300)")
+    daemon.add_argument("--cpu-epsilon", type=float,
+                        help="CPU seconds over the 60s reference window that count as "
+                             "work (default 0.5)")
+    daemon.add_argument("--deny-workspace", action="append", default=[],
+                        help="additional held workspace id (never removes a default)")
+    daemon.add_argument("--deny-pane", action="append", default=[],
                         help="additional reserved pane id (never removes a default)")
     return parser
 
@@ -819,15 +849,78 @@ def _emit(text: str) -> None:
         sys.stdout.write("\n")
 
 
+def _run_daemon(args: argparse.Namespace, *,
+                clock: Callable[[], float] = time.time) -> int:
+    """The one Behold process that runs continuously and writes a file.
+
+    Everything the daemon reads is injected through :class:`behold.liveness.LivenessDaemon`,
+    so the tests drive it with a fixture topology and a fixture ``/proc``. The roster is
+    untouched: it never imports this path and never reads the published snapshot.
+    """
+    from . import liveness as liveness_mod
+
+    if args.root:
+        paths = Paths.for_root(args.root)
+        if args.snapshot:
+            paths.snapshot = args.snapshot
+        if args.proc_root:
+            paths.proc_root = args.proc_root
+    elif args.snapshot:
+        paths = Paths(root=None)
+        paths.snapshot = args.snapshot
+        paths.proc_root = args.proc_root or "/proc"
+    else:
+        paths = Paths.for_live()
+        if args.proc_root:
+            paths.proc_root = args.proc_root
+
+    policy = guard.Policy(
+        denied_workspaces=guard.DENIED_WORKSPACES | frozenset(args.deny_workspace),
+        denied_panes=guard.DENIED_PANES | frozenset(args.deny_pane),
+    )
+    config = liveness_mod.config_for_args(
+        output_path=args.output,
+        interval_s=args.interval,
+        stuck_after_s=args.stuck_after,
+        working_window_s=args.working_window,
+        cpu_epsilon_s=args.cpu_epsilon,
+    )
+    daemon = liveness_mod.LivenessDaemon(
+        policy=policy, paths=paths, config=config, clock=clock)
+    if not args.once:
+        sys.stderr.write(
+            f"behold daemon: publishing {config.output_path} every "
+            f"{config.interval_s:g}s\n")
+        sys.stderr.flush()
+    try:
+        document = daemon.run(once=args.once)
+    except KeyboardInterrupt:
+        return EXIT_OK
+    except liveness_mod.LivenessError as exc:
+        sys.stderr.write(f"behold daemon: {exc}\n")
+        return EXIT_SOURCE
+    except guard.DeniedRead as exc:
+        sys.stderr.write(f"behold daemon: denied read: {exc}\n")
+        return EXIT_GUARD
+    except SourceError as exc:
+        sys.stderr.write(f"behold daemon: {exc}\n")
+        return EXIT_SOURCE
+    if args.once:
+        sys.stdout.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None, *,
          clock: Callable[[], float] = time.time) -> int:
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw:
         raw = ["roster"]
-    elif raw[0] not in ("roster", "--version", "-h", "--help"):
+    elif raw[0] not in ("roster", "daemon", "--version", "-h", "--help"):
         raw = ["roster", *raw]
     args = parser.parse_args(raw)
+    if args.command == "daemon":
+        return _run_daemon(args, clock=clock)
     if args.command in (None, "roster"):
         try:
             return _run_roster(args, clock=clock)

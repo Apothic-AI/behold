@@ -1,17 +1,20 @@
 # behold
 
-> **A read-only, derive-on-demand fleet roster.**
+> **A read-only, derive-on-demand fleet roster — plus one optional liveness daemon.**
 > One command reads the stores that already exist and prints what it found, with every value
 > carrying its state, its source, when it was observed and why it is missing.
 
 `behold` answers the question *"what is this fleet actually doing right now, and how do I
-know?"* without becoming part of the fleet. It is a single process with no daemon, no
-service, no socket and no network access. It derives the roster on demand, prints it to
-stdout, and exits.
+know?"* without becoming part of the fleet. The **roster** is a single process with no
+daemon, no service, no socket and no network access; it derives on demand, prints to
+stdout, and exits. `behold daemon` is the operator's explicit exception (2026-12-03,
+swarm-upov): a small loop that publishes ONE liveness snapshot for herdr to consume. The
+roster never depends on it and never reads its file.
 
-The one thing it writes is its **own cache**: a SQLite database in Behold's own directory,
+The roster writes only its **own cache**: a SQLite database in Behold's own directory,
 holding sanitized runtime state and the topology it captured. It is derived state — delete
-it and the roster re-derives everything from the stores on disk.
+it and the roster re-derives everything from the stores on disk. The daemon writes only its
+own snapshot, atomically.
 
 ```sh
 behold roster --root /path/to/fixture-tree --markdown
@@ -106,14 +109,17 @@ V5 adds exactly **two narrow seams** to that fail-closed default, and both are t
 * a **cache write scope** for one configured cache path family, open only for the
   duration of one block.
 
-`behold` writes **no file other than its own cache**. There is no `--output` flag, so a
-symlink planted at a would-be output path has no surface to exploit. Redirect stdout if
-you want a file.
+The **roster** writes no file other than its own cache. There is no roster `--output`
+flag, so a symlink planted at a would-be output path has no surface to exploit. Redirect
+stdout if you want a file. The daemon has exactly one output path and writes it with
+temp-file + `os.replace`.
 
 ### What it is not
 
-* No daemon, no service, no socket, no port. The one database is Behold's own cache, in
-  Behold's own directory, holding derived state that can be deleted at any time.
+* The **roster** has no daemon, no service, no socket and no port; `behold daemon` is a
+  separate, optional process that the roster never imports or waits on. The one database
+  is Behold's own cache, in Behold's own directory, holding derived state that can be
+  deleted at any time.
 * No write to any fleet store. No herdr or pi reporter. Nothing is pushed back.
 * **No general external execution.** The git, jj and herdr *adapters* were removed in V3:
   a child process is not confined by an in-process audit hook, and repository config can
@@ -128,7 +134,40 @@ you want a file.
 * No exact proof of which extensions were loaded. An inert extension registers no tool, so
   the tool list cannot prove the inventory. `E-1` is `inferred` and says so.
 * No claim that the roster knows whether a lane is making progress. `H-5` is the status
-  string herdr reported, verbatim.
+  string herdr reported, verbatim. The optional daemon's snapshot is the one liveness
+  derivation; it is published for consumers, not folded into the roster.
+
+### The optional liveness daemon (`behold daemon`)
+
+The daemon exists because a screen-derived `working` can outlive the work: a lane waiting
+on a deadlocked child keeps its spinner and reports `working` forever. It reads four
+signals and publishes them with provenance to
+`~/.local/state/behold/liveness.json` (override: `BEHOLD_LIVENESS_PATH`):
+
+1. the pane's **live foreground pid** from `herdr pane process-info`, checked in `/proc`;
+2. the pi **session** JSONL's last timestamped entry (`behold.session.load_tail`, the same
+   parser and `last_entry_ts()` / `turn_span()` the roster uses);
+3. the newest **worktree** mtime, bounded by depth, entry count and deadline;
+4. the **process-tree CPU delta** between ticks.
+
+Screen/PTY output is not an input. CPU delta is what keeps a legitimate long tool call — a
+10-minute `go test` writes nothing to the session while it runs — from being called a
+stall. States are `working`, `stuck`, `idle`, `dead` and `unknown`; every lane carries
+`evidence`, `reasons` and `missing`, and a missing value is reported as missing rather
+than defaulted. `evidence.quietSeconds` is the conservative minimum of the measured
+session and worktree ages, for consumers that want one number instead of two. The defaults are a 30 s tick, 1 h quiet before `stuck`, a 5 min working
+window, a 0.5 CPU-second epsilon per 60 s, and two consecutive quiet ticks. All are
+configurable (`--stuck-after`, `--working-window`, `--cpu-epsilon`, `--interval`, or the
+matching `BEHOLD_*` environment variables).
+
+```sh
+behold daemon --once              # one tick, publish, print the snapshot
+behold daemon --interval 30       # the loop (behold-daemon.service runs this)
+```
+
+The published map is keyed by **pane id** (`w89:p1`); each entry's `evidence.pane` repeats
+it and `evidence.workspaceId` carries the workspace. See the design at
+`~/.local/state/yellowstone/behold-liveness/design.md` for the consumer contract.
 
 ---
 
@@ -628,8 +667,9 @@ one incarnation the highest sequence number is the observation. An order that ca
 decided is refused, not guessed at. The result does not depend on the order the files
 happen to be listed in.
 
-A socket or a daemon would remove the latency and cost a background process on every
-lane. The file does neither.
+A socket would remove the latency and cost a background process on every lane. The file
+does neither. The optional liveness daemon is a separate reader: it does not carry runtime
+records, it publishes one derived snapshot.
 
 ### The lifecycle: when the reporter writes
 
@@ -1902,11 +1942,13 @@ behold/field.py             the Field type: state / class / source / method / ag
 behold/guard.py             pre-read deny policy + the audit-hook read-only and network guard
                             + the one-shot spawn permit + the cache write scope
 behold/identity.py          pin + pane-matched lane record + the /proc cross-check
-behold/session.py           JSONL tree, active-branch chain, derived aggregates
+behold/session.py           JSONL tree, active-branch chain, derived aggregates; load_tail
+                            for the daemon's bounded terminal-fact read
+behold/liveness.py          the optional daemon: four signals, classification, atomic publish
 behold/procfs.py            pid triple, allowlisted environment read
 behold/lane.py              one lane record: every operator field id
 behold/render.py            JSON and Markdown, filter and sort, budget targets
-behold/watch.py             bounded re-derive on input change (no daemon)
+behold/watch.py             bounded re-derive on input change (the roster; no daemon)
 behold/util.py              time, JSONL and path helpers
 behold/sources/__init__.py  the Paths object and the source-error type
 behold/sources/herdr.py     the snapshot adapter
@@ -1932,6 +1974,11 @@ FIELD-LEDGER.md             per-field source, state and remaining gate
 **V4.** This is the FT-21 P1+P2 foundation: a single-process, no-daemon, no-database CLI
 that derives a fleet roster from stores that already exist, on demand, with every value
 carrying its class, source, observation time and reason.
+
+**V6.** The operator overrode the no-daemon rule on 2026-12-03 (swarm-upov): `behold
+daemon` publishes one lane-liveness snapshot for herdr to consume. The roster's behaviour
+is unchanged; the daemon is optional, and a missing/stale snapshot means the consumer
+falls back to its old screen-derived behaviour.
 
 **V5.** This is the cache-and-capture tranche. It adds three things to the V4 foundation
 and changes the CLI's default:

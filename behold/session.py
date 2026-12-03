@@ -24,6 +24,7 @@ before anything else can see it.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field as dc_field
 from typing import Any
@@ -351,6 +352,9 @@ CHAIN_PARTIAL = "chain_partial"
 #: No usable leaf at all (the leaf id is not in the file). Nothing can be reconstructed.
 CHAIN_BROKEN = "broken_parent"
 CHAIN_CYCLE = "cycle"
+#: A bounded tail read, not a reconstructed active branch. Terminal facts (the last
+#: timestamped entry, the last turn's start) are valid; aggregates are not.
+CHAIN_TAIL = "tail"
 LEAF_HINT_INVALID = "leaf_hint_invalid"
 
 
@@ -605,6 +609,39 @@ class SessionView:
                 return entry.ts
         return None
 
+    def last_entry(self) -> Entry | None:
+        """The last entry on the active chain that carries a timestamp.
+
+        A live session's final line can be an entry type pi writes without a timestamp;
+        the newest timestamped entry is the honest answer to "when did this lane last
+        write something" and keeps that question from silently returning nothing.
+        """
+        for entry in reversed(self.chain):
+            if entry.ts is not None:
+                return entry
+        return None
+
+    def last_entry_kind(self) -> str | None:
+        """What the last activity was: tool_call, assistant_message, user_message, ...
+
+        ``tool_call`` is the important one for liveness: pi records the assistant message
+        that *starts* a tool call, then writes nothing until the tool returns. A long,
+        legitimate tool call therefore looks exactly like a stall to session-age alone;
+        the caller must use a second signal (the process tree's CPU delta).
+        """
+        entry = self.last_entry()
+        if entry is None:
+            return None
+        if entry.type == "message":
+            if entry.role == "assistant":
+                return "tool_call" if entry.tool_calls else "assistant_message"
+            if entry.role == "user":
+                return "user_message"
+            if entry.role == "toolResult":
+                return "tool_result"
+            return f"message:{entry.role or 'unknown'}"
+        return entry.type
+
     # -- replay: tools, skills ----------------------------------------------------
     def replay(self) -> dict[str, Any]:
         tools: set[str] = set()
@@ -772,6 +809,94 @@ def load(
         duplicate_ids=result.duplicate_ids,
         bytes_read=result.bytes_read,
         lines=result.lines,
+    )
+
+
+def load_tail(path: str, policy: Any, *, max_bytes: int = 256 * 1024) -> SessionView:
+    """Read only the last ``max_bytes`` of a session file, for terminal facts.
+
+    The liveness daemon reads a session on every tick, and a live session on this fleet
+    has been measured at 183.8 MB. ``load()`` reads the whole file, which is right for a
+    roster run and wrong for a process that runs forever. This reads a bounded tail and
+    runs the **same** ``_compact`` parser over it: one derivation, two read depths.
+
+    What this deliberately does not do is reconstruct the active branch. A tail has no
+    leaf history, so the view is marked :data:`CHAIN_TAIL` and only the terminal facts
+    are valid: ``last_entry_ts()``, ``last_entry_kind()`` and ``turn_span()``. Aggregates
+    (totals, context, replay) must never be computed from it.
+
+    A partial first line (the read began mid-entry) is dropped, as is a partially written
+    final line. Neither is an error: a session file is appended to while it is read.
+    """
+    policy.check_path(path, "session")
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        start = max(0, size - max(0, int(max_bytes)))
+        fh.seek(start)
+        data = fh.read()
+
+    text = data.decode("utf-8", "replace")
+    trailing_newline = text.endswith("\n")
+    lines = text.split("\n")
+    if start > 0 and lines:
+        # The read began mid-line: the first fragment is not an entry.
+        lines = lines[1:]
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    partial_tail = False
+    malformed = 0
+    entries: list[Entry] = []
+    header: dict[str, Any] | None = None
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            if index == len(lines) - 1 and not trailing_newline:
+                partial_tail = True
+            else:
+                malformed += 1
+            continue
+        if not isinstance(obj, dict):
+            malformed += 1
+            continue
+        if obj.get("type") == "session" and header is None:
+            header = obj
+            continue
+        entries.append(_compact(obj))
+
+    by_id = {entry.id: entry for entry in entries if entry.id}
+    leaf_id = entries[-1].id if entries and entries[-1].id else None
+    diagnostics = [f"tail_read_bytes:{len(data)}", f"tail_start_byte:{start}"]
+    if partial_tail:
+        diagnostics.append("partial_final_line_ignored")
+    if malformed:
+        diagnostics.append(f"malformed_lines:{malformed}")
+    return SessionView(
+        path=path,
+        realpath=util.realpath(path),
+        version=header.get("version") if isinstance(header, dict) and isinstance(header.get("version"), int) else None,
+        header_id=header.get("id") if isinstance(header, dict) and isinstance(header.get("id"), str) else None,
+        header_cwd=header.get("cwd") if isinstance(header, dict) and isinstance(header.get("cwd"), str) else None,
+        header_ts=util.parse_iso(header.get("timestamp")) if isinstance(header, dict) else None,
+        parent_session=header.get("parentSession")
+        if isinstance(header, dict) and isinstance(header.get("parentSession"), str)
+        else None,
+        entries=entries,
+        by_id=by_id,
+        leaf_id=leaf_id,
+        leaf_source="tail",
+        chain=entries,
+        chain_state=CHAIN_TAIL,
+        diagnostics=diagnostics,
+        partial_tail=partial_tail,
+        malformed=malformed,
+        duplicate_ids=0,
+        bytes_read=len(data),
+        lines=len(lines),
     )
 
 

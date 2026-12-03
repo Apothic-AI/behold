@@ -246,6 +246,10 @@ _AUDIT_STATE = {
 #: refused by :func:`permit_spawn` itself, before any process exists.
 SPAWN_PERMIT_PURPOSES: tuple[str, ...] = (
     "herdr-snapshot-capture",
+    # The liveness daemon asks herdr for one pane's LIVE foreground process. It is the
+    # same read-only shape as the snapshot capture: one exact argv, one shot, no shell.
+    # A pid read from a stored record is the defect this replaces.
+    "herdr-pane-process-info",
     # FT-91: the mode composition digest must be computed by pi-modes own fingerprint,
     # and the only way to call it is the owner-side script. One exact argv per call,
     # one shot, purpose recorded in the guard event log — the same shape as the snapshot

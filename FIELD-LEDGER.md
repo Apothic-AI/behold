@@ -143,7 +143,7 @@ This revision aligns the ledger with the code that actually ships and with `READ
 | Source | the cache's `pi_state_current`, joined on `(pane id, session id)` |
 | Class | `last_observed` — a past observation that cannot be confirmed current |
 | Privacy | 0 (the allowlisted scalars are counts, ids and paths) |
-| Never | a replacement for the disk-derived fields; a value from another session; a stale value presented as current; **a liveness claim** |
+| Never | a replacement for the disk-derived fields; a value from another session; a stale value presented as current; **a liveness claim from this field** (the optional daemon's `liveness.json` is the one liveness derivation — see `DECISIONS.md`, 2026-12-03) |
 | The `incarnation` in the value | the boot id, pid and start ticks of the process that wrote the record: **who** wrote it, never that it is still running |
 
 | Situation | State | Value |
