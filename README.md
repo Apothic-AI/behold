@@ -160,6 +160,16 @@ window, a 0.5 CPU-second epsilon per 60 s, and two consecutive quiet ticks. All 
 configurable (`--stuck-after`, `--working-window`, `--cpu-epsilon`, `--interval`, or the
 matching `BEHOLD_*` environment variables).
 
+**Consumer freshness contract: 90 seconds.** An entry is authoritative only while its
+`observedAt` (falling back to the document's) is no older than 90 s — the publisher owns that
+number, and a consumer must read it here rather than invent its own tolerance. Older than that
+is *unmeasured*, not current: fall back to whatever the consumer did before and print that the
+snapshot was stale. Two consumers with two tolerances would recreate the two-derivations problem
+the snapshot exists to end. At the default 30 s tick, 90 s is three ticks — one slow tick is
+tolerated, and a stopped daemon is detectable within three. `herdr` implements exactly this
+(`src/liveness.rs`, `HERDR_LIVENESS_SNAPSHOT` for the path); Overlord's `idle-with-work.py` reads
+the same value and says so in its header.
+
 ```sh
 behold daemon --once              # one tick, publish, print the snapshot
 behold daemon --interval 30       # the loop (behold-daemon.service runs this)
