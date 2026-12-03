@@ -25,7 +25,8 @@ not the field contract:
   published by the reporter from `ctx.ui.getEditorText()`. The text itself never leaves the process:
   nothing on disk records the buffer, and a pane read reconstructs it lossily from box-drawing
   characters, which is why `new-self.py` and `broadcast-to-fleet.py` were scraping for it. The
-  per-lane count is therefore **59** (**60** unique with `M-4`).
+  per-lane count is therefore **59** (plus `M-4`, global-only, and the workspace-only
+  `W-1`..`W-4`).
 * **`chain_partial` is a first-class `chain_state`.** A dangling `parentId` (compaction or
   context-edit residue) used to reject the whole session, which made every field of a compacted
   lane unreadable. The reachable branch is now kept, `P-4.chain_state` reads `chain_partial` with the
@@ -352,12 +353,15 @@ in `behold.lanes.by_field_state`.
 
 ## Identity count (re-derived, not hand-kept)
 
-There are **60 unique field ids** in this ledger: **59 per-lane** ids plus `M-4`, which is
-global-only and never a lane field. The two code-side lists agree exactly and are the
-source of truth:
+There are **60 lane/global field ids**: **59 per-lane** ids plus `M-4`, which is
+global-only and never a lane field. The document also carries **4 workspace-only** ids
+(`W-1`..`W-4`) in the top-level `workspaces` block, for **64 unique ids** in total. Those
+four are deliberately outside the lane id lists, because a workspace with no agent pane has
+no lane to carry them. The two code-side lists agree exactly and are the source of truth:
 
-* `behold/lane.py::_ALL_FIELD_KEYS` — the 58 ids a lane must carry;
-* `behold/render.py::field_order()` — the same 58 ids, in render order;
+* `behold/lane.py::_ALL_FIELD_KEYS` — the 59 ids a lane must carry;
+* `behold/render.py::FIELD_IDS` — the same 59 ids, in render order (returned by
+  `field_order()`; it is the projection allowlist, and `W-*` is not projectable);
 * `behold/cli.py` `Runner.document()` — emits `global["M-4"]` **once**, outside the lane
   list.
 
@@ -472,20 +476,45 @@ per-message durations, not a live stream rate.
 | # | Field | Output key | Priv | State here | Source / method | Gate |
 |---|---|---|---|---|---|---|
 | R-1 | git branch + oid | `R-1` | 0 | **U** (always) | `unknown(repo-adapter-not-isolated)`; source `git branch + oid: adapter removed in V3`; note: requires a separately reviewed isolated execution boundary | a reviewed isolated execution boundary — **there is no `--git` flag** |
-| R-2 | worktree identity | `R-2` | 0 | **U** (always) | herdr's `workspaces[].worktree` half only; `unknown(repo-adapter-not-isolated)` when a worktree is reported, `unknown(no worktree record and no git adapter)` otherwise | same |
+| R-2 | worktree identity | `R-2` | 0 | U / absent | herdr's `workspaces[].worktree` plus the workspace's published jj tokens. Worktree reported: `unknown(repo-adapter-not-isolated)`, note names the repo (and says "different objects" when the workspace is also a jj workspace). jj tokens and no worktree: `absent(jj workspace: no git worktree record)`. Neither: `unknown(no worktree record and no jj tokens in the snapshot)` | a reviewed isolated execution boundary for the git cross-check |
 | R-3 | dirty counts | `R-3` | 0 | **U** (always) | `unknown(repo-adapter-not-isolated)`; source `git dirty counts: adapter removed in V3` | same |
 | R-4 | ahead/behind/stash | `R-4` | 0 | **U** (always) | `unknown(repo-adapter-not-isolated)`; source `git ahead/behind/stash: adapter removed in V3` | same — **there is no `--stash-count` flag** |
-| R-5 | jj detected | `R-5` | 0 | A / absent / expired | `.jj` presence by `stat` plus `tokens.jj_bookmark` (TTL-aware); **no jj binary is ever run**; note: detection only | — |
+| R-5 | jj workspace + published state | `R-5` | 0 | A / absent / expired | the workspace's `tokens.jj_bookmark` / `jj_change` / `jj_status` (TTL-aware) plus `.jj` presence by `stat` at the lane cwd; value `{jj_workspace, jj_bookmark, jj_change, jj_status, workspace_source}` where `workspace_source` is `snapshot tokens`, `lane cwd .jj (stat only)` or both; **no jj binary is ever run** | — |
 | R-6 | jj bookmark/change/status | `R-6` | 0 | **U** (always) | `unknown(repo-adapter-not-isolated)`; source `jj bookmark/change/status: adapter removed in V3` | same — **there is no `--jj` flag** |
 | R-7 | non-repo lane | `R-7` | 0 | A | `.git`/`.jj` presence by `stat` → `NO_REPO` / `git` / `jj` / `git+jj`; note: absence of a repository is an expected state, not an error | — |
 
 The git and jj adapters were **removed** in V3, not gated behind a flag: a child process is
 not contained by the in-process audit hook, and repository config can make even a
-read-only `git` argv run a helper writer. `R-1`, `R-2`, `R-3`, `R-4` and `R-6` are
-therefore `unknown` in **every** lane, with the stable reason
-`repo-adapter-not-isolated`. Re-enabling them is a capability decision with its own
-review, **not** a flag flip — and today `argparse` rejects `--git`, `--jj` and
-`--stash-count` outright (exit 2). Detection by `stat` (`R-5`, `R-7`) is pure and stays.
+read-only `git` argv run a helper writer. `R-1`, `R-3`, `R-4` and `R-6` are therefore
+`unknown` in **every** lane, with the stable reason `repo-adapter-not-isolated`; `R-2` is
+`unknown` only when herdr reported a worktree, because that half is real but the git
+cross-check is gone. Re-enabling them is a capability decision with its own review, **not**
+a flag flip — and today `argparse` rejects `--git`, `--jj` and `--stash-count` outright
+(exit 2). Detection by `stat` (`R-5`, `R-7`) is pure and stays.
+
+**The jj/git distinction.** A workspace publishes its own identity and Behold reads that,
+never a guess from a path. jj tokens (`jj_bookmark`, `jj_change`, `jj_status`) mean the
+workspace is a jj workspace; a `worktree` record means herdr found a git checkout. Both
+together is a colocated jj workspace — `jj workspace add --colocate` writes a Git worktree
+alongside the jj workspace, and the two records describe different objects. A plain git
+worktree in a colocated repo publishes **no** jj tokens: jj does not see it, so it is a git
+worktree only. `R-5` is workspace-scoped, so a lane in a subdirectory of a jj workspace is
+recognised from the tokens even when its cwd has no `.jj`.
+
+## workspace inventory (not lane fields)
+
+`W-1`..`W-4` live in the roster's top-level `workspaces` block, one record per admitted
+workspace, derived from the same snapshot read. They are **not** lane ids: a workspace
+whose pane runs no agent has no lane, and this block is the only place it appears. Held
+workspaces are omitted entirely; the block's counts say how many. The ids are not
+selectable with `--fields` (which validates lane ids only).
+
+| # | Field | Output key | Priv | State here | Source / method | Gate |
+|---|---|---|---|---|---|---|
+| W-1 | workspace identity | `W-1` | 0 | A / absent | `workspaces[].label`, `number`, `focused` | — |
+| W-2 | VCS shape | `W-2` | 0 | D / absent | `kind` = jj_colocated / jj_workspace / git_worktree / git_checkout / none from the presence of jj tokens and `workspaces[].worktree` (`is_linked_worktree` picks the git kind); `jj` carries the published token values, `git` the worktree record; `absent(herdr reports neither ...)` for none | — |
+| W-3 | lane coverage | `W-3` | 0 | D | `agent_panes` = `|agents[] with this workspace_id|`; `emitted_lanes` = `|this run's lanes for it|`; `pane_count`/`tab_count` are herdr's declared counts. A note appears when `agent_panes = 0` | — |
+| W-4 | herdr agent status | `W-4` | 0 | A / absent | `workspaces[].agent_status` verbatim; note says it is herdr's terminal-derived status, **not a liveness claim**, and that a workspace with no agent pane has no agent to report on | — |
 
 ## mode / profile / rooms / goals / todos / crons
 
@@ -567,8 +596,9 @@ separately and never mixed.
 | B beads | 2 | — | `B-2` | — | `B-1` (1) |
 | **Total (lane ids)** | **59** | **8** | **5** | **6 items** | **46** |
 
-* **59 lane ids + 1 global-only id (`M-4`) = 60 unique ids.** `M-4` appears in the
-  `global` block, never in a lane's `fields`.
+* **59 lane ids + 1 global-only id (`M-4`) + 4 workspace-only ids (`W-1`..`W-4`) = 64
+  unique ids in the document.** `M-4` appears in the `global` block, never in a lane's
+  `fields`; `W-*` appears in the top-level `workspaces` block, never in a lane's `fields`.
 * **46 + 8 + 5 = 59.** The three columns partition the lane ids with nothing left over.
 * The **6 runtime-only items** are exactly `behold.runtime_only_pending`: `T-8`, `J-1`,
   `J-2`, `J-3`, `E-1` (exact list) and `M-7`.

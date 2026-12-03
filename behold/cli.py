@@ -36,6 +36,7 @@ from . import cache as cache_mod
 from . import field as F
 from . import guard, identity, lane as lane_mod, render, util, watch
 from . import admission
+from . import workspaces as workspaces_mod
 from .sources import Paths, SourceError, fleet_state, herdr, herdr_capture, pi_state, pil_roles, mode_composed
 
 EXIT_OK = 0
@@ -757,6 +758,9 @@ class Runner:
             "dagr_index": {"runs": len(self.dagr)},
         }
         generated = util.iso(time.time())
+        workspace_block = workspaces_mod.build(
+            ctx.snapshot, self.policy, lanes,
+            as_of=ctx.as_of_iso, as_of_epoch=ctx.as_of)
         document = render.document(
             lanes=lanes,
             ctx=ctx,
@@ -769,6 +773,7 @@ class Runner:
             wall_ms=getattr(ctx, "state_only_wall_ms", 0.0),
             cache=self.cache_summary().to_dict(),
             projection=self.projection,
+            workspaces=workspace_block,
         )
         # How much session reading this run did, so a caller can see that a projection
         # skipped it rather than guess from the wall time.

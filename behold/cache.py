@@ -269,7 +269,7 @@ _TOPOLOGY_NESTED: dict[str, dict[str, dict[str, str]]] = {
             "repo_name": "str",
             "repo_key": "str",
         },
-        "tokens": {"jj_bookmark": "any"},
+        "tokens": {"jj_bookmark": "any", "jj_change": "any", "jj_status": "any"},
     },
 }
 
@@ -728,18 +728,20 @@ def sanitize_topology(document: Mapping[str, Any] | None, *, policy: Any = None,
                 value = record.get(key)
                 if not isinstance(value, Mapping):
                     continue
-                if set(spec) == {"jj_bookmark"}:
-                    # jj_bookmark may be a string or a small {value, expires_at} object.
-                    bookmark = value.get("jj_bookmark")
-                    if isinstance(bookmark, (str, Mapping)):
-                        item[key] = {"jj_bookmark": bookmark}
-                    continue
                 sub: dict[str, Any] = {}
                 for sub_key, sub_kind in spec.items():
-                    if sub_key in value:
-                        coerced = _coerce(sub_kind, value[sub_key])
-                        if coerced is not None:
-                            sub[sub_key] = coerced
+                    if sub_key not in value:
+                        continue
+                    if sub_kind == "any":
+                        # A workspace metadata token is a string or a small
+                        # {value, expires_at} object; anything else is not a token.
+                        raw = value[sub_key]
+                        if isinstance(raw, (str, Mapping)):
+                            sub[sub_key] = raw
+                        continue
+                    coerced = _coerce(sub_kind, value[sub_key])
+                    if coerced is not None:
+                        sub[sub_key] = coerced
                 if sub:
                     item[key] = sub
             if item:

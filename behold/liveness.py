@@ -17,7 +17,10 @@ Signals, in the order they decide:
 3. **Worktree activity** — the newest mtime under the lane's checkout, bounded by
    depth, entry count and a deadline. ``.git`` and ``node_modules`` are never entered;
    generated stores (``target``, ``.venv``, caches) are skipped as well, because a
-   deadlocked build can touch them without making progress.
+   deadlocked build can touch them without making progress. The path is
+   ``worktree.checkout_path`` when herdr reports one; a jj workspace publishes no
+   worktree record, so its path is the cwd of the workspace's panes (recorded as
+   ``worktreePathSource`` in the published evidence).
 4. **Process-tree CPU delta** between ticks, summed over the pane's foreground tree.
 
 Screen/PTY output is **not** an input. The only screen-derived value read is herdr's own
@@ -40,7 +43,7 @@ from dataclasses import dataclass, field as dc_field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import guard, session, util
-from .sources import Paths, herdr, herdr_capture
+from .sources import Paths, herdr, herdr_capture, repo
 
 SCHEMA_VERSION = 1
 SOURCE = "behold-daemon"
@@ -587,13 +590,37 @@ class LivenessDaemon:
         return None
 
     @staticmethod
-    def _worktree_paths(snapshot: herdr.Snapshot, workspace_id: str | None) -> tuple[str, ...]:
+    def _workspace_paths(snapshot: herdr.Snapshot,
+                         workspace_id: str | None) -> tuple[tuple[str, ...], str]:
+        """The workspace path the activity signal scans, and where the path came from.
+
+        A git workspace's path is the authoritative `worktree.checkout_path`. A jj
+        workspace publishes jj tokens and **no** worktree record, so its working-copy root
+        is taken from the cwd of the panes herdr reports for that workspace. The fallback
+        is deliberately limited to a workspace that publishes jj tokens: for a git
+        workspace a pane cwd could be a subdirectory, and would weaken the signal instead
+        of restoring it. Nothing is invented when neither source exists.
+        """
         workspace = snapshot.workspace(workspace_id)
         worktree = workspace.get("worktree") if isinstance(workspace.get("worktree"), dict) else None
         path = worktree.get("checkout_path") if isinstance(worktree, dict) else None
         if isinstance(path, str) and path.strip():
-            return (os.path.abspath(os.path.expanduser(path)),)
-        return ()
+            return (os.path.abspath(os.path.expanduser(path)),), "worktree.checkout_path"
+        if repo.jj_tokens(workspace):
+            paths: dict[str, None] = {}
+            for pane in snapshot.panes:
+                if not isinstance(pane, dict) or pane.get("workspace_id") != workspace_id:
+                    continue
+                cwd = pane.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    paths.setdefault(os.path.abspath(os.path.expanduser(cwd)), None)
+                if len(paths) >= 4:
+                    # jj-waltz opens one pane per workspace; a workspace with many panes is
+                    # not worth four more bounded scans in one tick.
+                    break
+            if paths:
+                return tuple(paths), "pane.cwd (jj workspace: no worktree record)"
+        return (), ""
 
     def _lane(
         self,
@@ -704,10 +731,11 @@ class LivenessDaemon:
         else:
             missing.append("session: no agent_session path")
 
-        worktree_paths = self._worktree_paths(snapshot, workspace_id)
+        worktree_paths, worktree_path_source = self._workspace_paths(snapshot, workspace_id)
         worktree_age: float | None = None
         if worktree_paths:
             evidence["worktreePaths"] = list(worktree_paths)
+            evidence["worktreePathSource"] = worktree_path_source
             newest: float | None = None
             for path in worktree_paths:
                 scan = worktree_cache.get(path)
@@ -728,7 +756,7 @@ class LivenessDaemon:
                 worktree_age = max(0.0, now - newest)
                 evidence["worktreeAgeSeconds"] = round(worktree_age, 3)
         else:
-            missing.append("worktree: no workspace worktree path")
+            missing.append("worktree: no workspace worktree path and no jj workspace pane cwd")
 
         # One conservative number for consumers that do not want to min() the ages
         # themselves: the smallest measured quiet age. It is a bound, not a verdict.

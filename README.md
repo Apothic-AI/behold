@@ -147,7 +147,11 @@ signals and publishes them with provenance to
 1. the pane's **live foreground pid** from `herdr pane process-info`, checked in `/proc`;
 2. the pi **session** JSONL's last timestamped entry (`behold.session.load_tail`, the same
    parser and `last_entry_ts()` / `turn_span()` the roster uses);
-3. the newest **worktree** mtime, bounded by depth, entry count and deadline;
+3. the newest **worktree** mtime, bounded by depth, entry count and deadline.
+   The path is `worktree.checkout_path`; a jj workspace publishes no worktree record, so
+   its path is the cwd of that workspace's panes (at most four), recorded as
+   `evidence.worktreePathSource`. A workspace with neither source reports the gap in
+   `missing` rather than scanning a guessed directory;
 4. the **process-tree CPU delta** between ticks.
 
 Screen/PTY output is not an input. CPU delta is what keeps a legitimate long tool call — a
@@ -940,6 +944,7 @@ see `pi-extension/README.md` for the exact status.
   "behold": { /* run metadata, privacy rules, counts, timings */ },
   "global": { /* M-4 plus three machine-level summaries */ },
   "lanes":  [ /* one envelope per lane */ ],
+  "workspaces": { /* one typed record per admitted workspace (W-1..W-4) */ },
   "diagnostics": [ /* per-lane notices about damaged or disagreed data */ ]
 }
 ```
@@ -1008,6 +1013,41 @@ or a chain problem).
 
 `handles` holds `pane_id`, `workspace_id`, `tab_id`, `workspace_label`, `name`,
 `name_layer` and `agent_status`.
+
+### The `workspaces` block
+
+The lane list shows panes that run an agent. A workspace whose pane runs no agent — a
+hibernated lane, a jj workspace opened for a shell, a container a plugin left behind —
+would otherwise appear only as a number in `behold.snapshot.workspaces`. This block is the
+workspace's own typed record, derived from the same snapshot read and from nothing else. It
+runs no child, walks no directory, and makes **no liveness claim**.
+
+| Key | What it holds |
+|---|---|
+| `total` | workspaces in the snapshot |
+| `emitted` | entries below; a held or unidentifiable workspace is omitted |
+| `held` | held workspaces, omitted entirely (`w2`) — no label, no path, no counts |
+| `skipped` | records with no canonical workspace id, omitted fail-closed |
+| `entries` | one `{key, handles, fields}` record per admitted workspace |
+| `projection` | says that workspace entries are not projected by `--fields`/`--summary`, and that `W-3.emitted_lanes` counts the lane records this document carries (after `--lane`/`--filter`/`--sort`) |
+
+Each entry carries `W-1` identity, `W-2` VCS shape, `W-3` coverage and `W-4` herdr's raw
+agent status. `W-2.value.kind` is one of:
+
+| kind | what the workspace publishes |
+|---|---|
+| `jj_workspace` | jj tokens and no git worktree record |
+| `jj_colocated` | both a jj workspace and a git worktree — different objects, not a disagreement |
+| `git_worktree` | a linked git worktree; no jj tokens, so **not** a jj workspace even in a colocated repo |
+| `git_checkout` | a non-linked git checkout; no jj tokens |
+| *(field `absent`)* | neither record is published; nothing is inferred from a stat or a child |
+
+A plain git worktree in a colocated repo is invisible to jj and publishes no jj tokens, so
+it is a `git_worktree`. A jj workspace created without `--colocate` has no git worktree, so
+it is a `jj_workspace`. `W-3` reports `agent_panes` and `emitted_lanes`: a workspace with
+`agent_panes = 0` has no lane, which is why the lane list has nothing to say about it.
+`W-4` repeats herdr's `agent_status`; `unknown` there with `agent_panes = 0` means there is
+no agent for herdr to report on — it is never read as idle.
 
 `identity` is the trust record, and it is the part worth reading before you trust anything
 else in the lane:
@@ -1095,7 +1135,7 @@ Every field is the same shape. This is a real `P-7` record from the fixture flee
 | `held` | refused before any path was opened (held workspace, reserved tab, reserved pane) | no |
 | `withheld` | class-2 content exists and is deliberately not exported | no |
 
-A field is never silently dropped. Every one of the 56 per-lane codes is always present in
+A field is never silently dropped. Every one of the 59 per-lane codes is always present in
 `fields`, either with a value or with a state and a reason.
 
 ### Field classes
@@ -1372,17 +1412,28 @@ Detection by `stat` is pure and stays.
 | Code | Field | What it means | Source | States |
 |---|---|---|---|---|
 | `R-1` | git branch + oid | The branch and commit the lane is on | *(adapter removed)* | **`unknown`, always** |
-| `R-2` | worktree identity | The repository the workspace is bound to | herdr's `workspaces[].worktree` only; the git cross-check is disabled | **`unknown`, always** |
+| `R-2` | worktree identity | The repository the workspace is bound to, and whether it is a git worktree at all | herdr's `workspaces[].worktree` plus the workspace's published jj tokens; the git cross-check is disabled | `unknown` (git half only) / `absent` (a jj workspace has no git worktree) |
 | `R-3` | dirty counts | Modified, staged, untracked and conflicted counts | *(adapter removed)* | **`unknown`, always** |
 | `R-4` | ahead / behind / stash | How far the branch has diverged, and the stash count | *(adapter removed)* | **`unknown`, always** |
-| `R-5` | jj detected | Whether the lane sits in a jj workspace, and its bookmark token | `.jj` presence by `stat`, plus the snapshot's `tokens.jj_bookmark` | `present`, `absent`, `expired` |
+| `R-5` | jj workspace + published state | Whether the lane sits in a jj workspace, and its bookmark, change id and working-copy status | the workspace's `tokens.jj_bookmark` / `jj_change` / `jj_status`, plus `.jj` presence at the lane cwd (`stat`) | `present`, `absent`, `expired` |
 | `R-6` | jj bookmark, change, status | The jj working-copy state | *(adapter removed)* | **`unknown`, always** |
 | `R-7` | non-repo lane | Whether the lane is in a repository at all | `.git` / `.jj` presence by `stat` | `present` |
 
-The reason string is the same for all five removed fields:
-`repo-adapter-not-isolated`. `R-5` needs no jj binary, and its bookmark token is
-TTL-aware: a token whose expiry has passed yields `expired`. `R-7` reads `NO_REPO`, `git`
-or `jj`, and the absence of a repository is an expected state, not an error.
+The reason string is the same for the five removed fields:
+`repo-adapter-not-isolated`. `R-5` needs no jj binary, and its tokens are TTL-aware: a
+token whose expiry has passed yields `expired`. `R-7` reads `NO_REPO`, `git` or `jj`, and
+the absence of a repository is an expected state, not an error.
+
+**jj workspaces are not git worktrees.** The two identities come from different fields of
+the same workspace record, and neither is inferred from the other. A jj workspace (created
+with `jw add`) publishes `jj_bookmark`, `jj_change` and `jj_status` through herdr workspace
+metadata; when it is not colocated, herdr reports no `worktree`, and `R-2` is `absent` with
+the reason `jj workspace: no git worktree record` — not a missing value. A plain git
+worktree publishes a `worktree` record and **no jj tokens**; jj does not track it, so it is
+a git worktree only. A colocated workspace (`jj workspace add --colocate`) publishes both,
+and `R-2`'s note says the two records are different objects. `R-5` is workspace-scoped, so
+a lane in a subdirectory of a jj workspace is still recognised from the workspace's tokens
+even when its own cwd has no `.jj`.
 
 ### M: mode, profile and rooms
 
@@ -1711,14 +1762,23 @@ These are limits of the design, stated so nobody has to discover them the hard w
 
 **Repository fields.**
 
-* `R-1`, `R-2`, `R-3`, `R-4` and `R-6` are `unknown(repo-adapter-not-isolated)` in every
-  lane. The `--git` and `--jj` opt-ins that an earlier draft described **no longer
-  exist**: the adapters were removed because a child process is not contained by an
-  in-process audit hook and repository config can make a read-only git argv run a helper
-  writer. The herdr **capture** is the one exception, and it is a different thing: a
-  read-only API call with an exact argv, behind a one-shot permit.
-* `R-5` detects a jj workspace by `stat` and reads the snapshot's bookmark token. It never
-  runs jj, and it says so in its `note`.
+* `R-1`, `R-3`, `R-4` and `R-6` are `unknown(repo-adapter-not-isolated)` in every lane;
+  `R-2` is `unknown` only when herdr reported a worktree at all (the git half has no
+  cross-check), and `absent` when the workspace is a jj workspace with no git worktree.
+  The `--git` and `--jj` opt-ins that an earlier draft described **no longer exist**: the
+  adapters were removed because a child process is not contained by an in-process audit
+  hook and repository config can make a read-only git argv run a helper writer. The herdr
+  **capture** is the one exception, and it is a different thing: a read-only API call with
+  an exact argv, behind a one-shot permit.
+* `R-5` reads the jj state the workspace **published** (`jj_bookmark`, `jj_change`,
+  `jj_status`) and stats `.jj` at the lane cwd. It never runs jj, and it says so in its
+  `note`. A workspace whose jj plugin has published no tokens is indistinguishable from a
+  non-VCS workspace in the snapshot; `W-2` says that outright instead of guessing.
+* The `workspaces` block describes a workspace from its own snapshot record. It cannot
+  tell whether a workspace's checkout directory still exists (a stranded container looks
+  the same as a live one), and it does not test that. A pane in a workspace with no agent
+  has no lane, so the lane roster is silent about it by construction; `W-3.agent_panes` is
+  where that is visible.
 
 **The capture and the cache.**
 
@@ -1957,6 +2017,8 @@ behold/session.py           JSONL tree, active-branch chain, derived aggregates;
 behold/liveness.py          the optional daemon: four signals, classification, atomic publish
 behold/procfs.py            pid triple, allowlisted environment read
 behold/lane.py              one lane record: every operator field id
+behold/workspaces.py        the top-level workspaces block: one typed record per admitted
+                            workspace (W-1..W-4), including a workspace with no agent pane
 behold/render.py            JSON and Markdown, filter and sort, budget targets
 behold/watch.py             bounded re-derive on input change (the roster; no daemon)
 behold/util.py              time, JSONL and path helpers
@@ -1971,7 +2033,7 @@ fixtures/herdr_session_snapshot.json  a representative herdr SessionSnapshot, bu
                             the installed herdr's own API schema
 pi-extension/behold-state.ts  the pi extension that reports runtime state to the spool
 pi-extension/README.md         the extension's contract and its propagation status
-tests/                      the eighteen suites above
+tests/                      the suites above
 tests/isolation.py          the Python fail-closed guard
 tests/run-tests.sh          the runner: the disposable tree, the fake capture
 FIELD-LEDGER.md             per-field source, state and remaining gate

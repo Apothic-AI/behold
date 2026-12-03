@@ -906,10 +906,16 @@ def _fill_repo(fields: dict[str, F.Field], ctx: Context, view: session.SessionVi
     """
     cwd = agent.get("cwd") if isinstance(agent.get("cwd"), str) else view.header_cwd
     detection = repo.detect(cwd)
+    # The workspace's own published identity, read before R-7 so the cwd answer can name
+    # a disagreement instead of silently contradicting the workspace.
+    shape = repo.workspace_shape(ws)
+    r7_note = "absence of a repository is an expected state, not an error"
+    if shape.has_jj and detection.kind in ("none", "git"):
+        r7_note += (f"; the lane cwd reads {detection.kind} while the workspace publishes jj"
+                    " tokens, and R-5 is the workspace-scoped answer")
     _add(fields, F.present("R-7", "NO_REPO" if detection.kind == "none" else detection.kind,
                            source=".git/.jj presence at lane cwd (stat only, no child)",
-                           observed_at=ctx.as_of_iso,
-                           note="absence of a repository is an expected state, not an error"))
+                           observed_at=ctx.as_of_iso, note=r7_note))
 
     for key, label in (("R-1", "git branch + oid"),
                        ("R-3", "git dirty counts"),
@@ -918,46 +924,75 @@ def _fill_repo(fields: dict[str, F.Field], ctx: Context, view: session.SessionVi
                                source=f"{label}: adapter removed in V3",
                                note="requires a separately reviewed isolated execution boundary"))
     # R-2 keeps the herdr-side worktree identity, which needs no child, and says which half
-    # is missing.
-    worktree = ws.get("worktree") if isinstance(ws.get("worktree"), dict) else None
-    if worktree:
+    # is missing. A jj workspace publishes jj tokens and no worktree, and that is not a
+    # missing git worktree.
+    worktree = shape.git
+    if worktree is not None:
+        repo_name = worktree.get("repo_name") if isinstance(worktree.get("repo_name"), str) else None
+        note = ("herdr reports " + (repo_name or "a repository")
+                + "; the git rev-parse cross-check is disabled because it needs a child")
+        if shape.has_jj:
+            note += (". This workspace also publishes jj tokens: a colocated jj workspace is a"
+                     " jj workspace AND a git worktree, two different objects, not a disagreement")
         _add(fields, F.unknown(
             "R-2", repo.NOT_ISOLATED,
             source="snapshot workspaces[].worktree (herdr half only)",
-            note=("herdr reports "
-                  + (worktree.get("repo_name") or "a repository")
-                  + "; the git rev-parse cross-check is disabled because it needs a child")))
+            note=note))
+    elif shape.has_jj:
+        _add(fields, F.absent(
+            "R-2", "jj workspace: no git worktree record",
+            source="snapshot workspaces[].worktree + workspaces[].tokens",
+            note=("herdr published jj tokens and no worktree, so this is a jj workspace, not a"
+                  " git worktree. A plain git worktree in a colocated repo publishes no jj"
+                  " tokens and stays a git worktree only")))
     else:
-        _add(fields, F.unknown("R-2", "no worktree record and no git adapter",
-                               source="snapshot workspaces[].worktree"))
+        _add(fields, F.unknown(
+            "R-2", "no worktree record and no jj tokens in the snapshot",
+            source="snapshot workspaces[].worktree + workspaces[].tokens"))
 
-    # R-5: cheap detection + a TTL-aware token from the snapshot; no jj invocation.
-    tokens = ws.get("tokens") if isinstance(ws.get("tokens"), dict) else {}
-    bookmark_token = tokens.get("jj_bookmark")
-    bookmark = bookmark_expired = None
-    if isinstance(bookmark_token, str):
-        bookmark = bookmark_token
-    elif isinstance(bookmark_token, dict):
-        bookmark = bookmark_token.get("value") if isinstance(bookmark_token.get("value"), str) else None
-        expires = bookmark_token.get("expires_at") or bookmark_token.get("expiresAt")
-        if isinstance(expires, str):
-            ts = util.parse_iso(expires)
-            bookmark_expired = ts is not None and ts < ctx.as_of
-    if bookmark and bookmark_expired:
-        _add(fields, F.expired("R-5", "jj_bookmark token TTL passed",
-                               source="snapshot workspaces[].tokens.jj_bookmark"))
-    elif bookmark or detection.has_jj:
-        _add(fields, F.present("R-5", {"jj_workspace": detection.has_jj,
-                                       "jj_bookmark": bookmark},
-                               source=".jj presence (stat) + snapshot tokens.jj_bookmark",
-                               observed_at=ctx.as_of_iso,
-                               note="detection only: no jj process is run"))
+    # R-5: the workspace's published jj state plus a cwd stat; no jj process is run. The
+    # tokens are workspace-scoped, so a lane in a subdirectory of a jj workspace is still
+    # recognised as one, and jj_change (the workspace's change id) is reported beside the
+    # bookmark. The expiry shape is kept for a snapshot that carries TTLs.
+    tokens = shape.jj
+    values, expired = repo.token_values(tokens, as_of_epoch=ctx.as_of)
+    detected_at_cwd = detection.has_jj
+    jj_workspace = bool(tokens) or detected_at_cwd
+    workspace_source = ("snapshot tokens + lane cwd .jj"
+                        if tokens and detected_at_cwd
+                        else "snapshot tokens" if tokens
+                        else "lane cwd .jj (stat only)")
+    value = {
+        "jj_workspace": True,
+        "jj_bookmark": values.get("jj_bookmark"),
+        "jj_change": values.get("jj_change"),
+        "jj_status": values.get("jj_status"),
+        "workspace_source": workspace_source,
+    }
+    note = ("published workspace metadata: no jj process is run. jj_change is the"
+            " workspace's change id and jj_bookmark its bookmark. A git worktree in a"
+            " colocated repo publishes no jj tokens and is not a jj workspace")
+    if expired:
+        # The value is kept so a live token is not hidden by a stale sibling; the state and
+        # the reason say which keys are no longer current.
+        _add(fields, F.expired("R-5", "jj token TTL passed: " + ", ".join(expired),
+                               value={**value, "expired": expired},
+                               source="snapshot workspaces[].tokens (jj_*)",
+                               observed_at=ctx.as_of_iso, note=note))
+    elif jj_workspace:
+        _add(fields, F.present(
+            "R-5", value,
+            source="snapshot workspaces[].tokens (jj_*) + .jj presence at lane cwd (stat only)",
+            observed_at=ctx.as_of_iso, note=note))
     else:
-        _add(fields, F.absent("R-5", "no .jj directory and no jj_bookmark token",
-                              source=".jj presence + snapshot tokens"))
+        _add(fields, F.absent("R-5", "no .jj directory at the lane cwd and no jj tokens published"
+                                       " by the workspace",
+                              source=".jj presence + snapshot workspaces[].tokens (jj_*)"))
     _add(fields, F.unknown("R-6", repo.NOT_ISOLATED,
                            source="jj bookmark/change/status: adapter removed in V3",
-                           note="a plain jj read can snapshot a working copy; removing the adapter avoids the question"))
+                           note=("the workspace's published jj tokens are reported in R-5; a live"
+                                 " jj read is not isolated, and a plain jj read can snapshot a"
+                                 " working copy")))
 
 
 def _emit_room_name(fields: dict[str, F.Field], ctx: Context, pin: dict[str, Any],

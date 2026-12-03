@@ -64,3 +64,58 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** `behold daemon` and the snapshot disappear; herdr falls back to screen matching and
   the w89-style hang again reads as `working`. The roster is unaffected either way: it does not import
   `liveness`, does not read `liveness.json`, and its behaviour and tests are unchanged.
+
+## 2026-12-03 — jj workspaces are their own shape (swarm-bl0)
+
+- **Date:** 2026-12-03
+- **Problem:** the fleet now creates jj workspaces (`jw add`). Herdr surfaces them as root
+  workspaces that publish `jj_bookmark`/`jj_change`/`jj_status` metadata and, when not
+  colocated, **no `worktree` record**. Behold called that "no worktree record and no git
+  adapter" (R-2), read only `jj_bookmark` (R-5), dropped `jj_change`/`jj_status` in the cache
+  sanitizer, and gave a workspace with no agent pane no representation at all — only a number
+  in `behold.snapshot.workspaces`. A plain git worktree in a colocated repo publishes no jj
+  tokens and is invisible to jj, so the two shapes must not be conflated in either direction.
+- **Change:** `sources/repo.py` gains `jj_tokens()`, `token_values()` and `workspace_shape()`
+  (pure snapshot reads: jj tokens and/or `workspaces[].worktree` → `jj_workspace`,
+  `jj_colocated`, `git_worktree`, `git_checkout`, `none`). R-2 is `absent(jj workspace: no
+  git worktree record)` for a jj workspace instead of `unknown(no worktree ...)`; R-5 exposes
+  the published change id and status beside the bookmark, is workspace-scoped (a subdirectory
+  lane is still recognised), and names which source answered. The cache token allowlist keeps
+  all three jj keys. New `behold/workspaces.py` emits a top-level `workspaces` block with four
+  workspace-only fields (`W-1` identity, `W-2` VCS shape, `W-3` coverage, `W-4` herdr's raw
+  agent status), plus Markdown rendering. The liveness daemon gains the same shape rule:
+  `_workspace_paths` uses `worktree.checkout_path` when herdr reports one and, only for a
+  workspace that publishes jj tokens, falls back to the cwd of that workspace's panes (at
+  most four, deduped), publishing `evidence.worktreePathSource`.
+- **Why this approach:** the workspace's own published tokens are the only jj signal available
+  without running jj (V3 removed the adapter for good reason), and they are workspace-scoped,
+  so they answer the question R-5 was trying to answer from a lane cwd stat. The inventory is
+  the smallest thing that can display an agentless jj workspace as itself: it reads the same
+  one snapshot, walks nothing, and adds no liveness claim. The daemon fallback exists because
+  without it a jj workspace's activity signal silently disappears (herdr prefers
+  `quietSeconds`, which would then be session-only) and a lane writing files during a quiet
+  session can read idle. Rejected: a second `.jj` stat walk of workspace roots
+  (unbounded-adjacent, and herdr's tokens are authoritative), treating a missing worktree as
+  an unknown repo (that is exactly the confusion), adding a workspaces subcommand (the roster
+  is one document; a section keeps the join trivial), and letting the daemon fall back to a
+  pane cwd for *every* workspace (a git pane cwd can be a subdirectory, which would weaken a
+  signal that is currently authoritative).
+- **Tested:** `tests/test_workspace_vcs.py` (17 tests): the fixture gains a full-token jj
+  workspace, a colocated workspace, a linked git worktree with no tokens, and an agentless jj
+  workspace. Tests pin both directions — jj recognised from tokens (including change/status)
+  and a git worktree's R-2/R-5 unchanged — plus the cache round-trip, token expiry, held
+  workspace omission, and the Markdown table; `tests/test_liveness.py` gains three tests (a
+  git workspace still uses its worktree record; a jj workspace uses the pane cwd and reads
+  working from a fresh file write; a plain workspace does not fall back to a pane cwd). Full
+  suite: 535 tests, OK (was 515).
+  Live snapshot (protocol 22, 55 workspaces): w6A starla and wF apothic-website-v2 read
+  `jj_workspace` with bookmark/change/status, `agent_panes=0`, status `unknown` (the bead's
+  shape); w1X sibyl reads `jj_colocated`; w7S/w7T (the `jj-*` named git worktrees) read
+  `git_worktree`, no jj tokens, and their lanes' R-5 is `absent`; w17/wE are unchanged.
+- **If reverted:** jj workspaces go back to reading as a missing git worktree, `jj_change`
+  (the actual workspace identity) and `jj_status` disappear, an agentless jj workspace becomes
+  invisible again, and the cache drops two of the three published jj tokens. A lane in a jj
+  workspace loses the worktree activity signal in `liveness.json`, so a file-writing lane with
+  a quiet session can be published as idle. Git worktrees are unaffected in either direction:
+  R-2 for a reported worktree, R-5 `absent`, and `worktree.checkout_path` as the daemon path
+  are pinned.

@@ -379,6 +379,7 @@ def document(
     watch: dict[str, Any] | None = None,
     cache: dict[str, Any] | None = None,
     projection: Projection | None = None,
+    workspaces: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # The projection is applied to the **emitted** lanes only, after every caller-supplied
     # derivation (the global block, in cli.py) has seen the complete lane records. A
@@ -444,6 +445,18 @@ def document(
         },
         "global": global_block,
         "lanes": emitted,
+        "workspaces": workspaces if workspaces is not None else {
+            "total": 0,
+            "emitted": 0,
+            "held": 0,
+            "skipped": 0,
+            "source": "not derived for this run",
+            "projection": (
+                "workspace entries are not projected by --fields/--summary;"
+                " W-3.emitted_lanes counts the lane records this document carries (after"
+                " --lane/--filter/--sort)"),
+            "entries": [],
+        },
         "diagnostics": diagnostics,
     }
     if watch is not None:
@@ -584,6 +597,44 @@ def to_markdown(doc: dict[str, Any], *, full: bool = False,
                         cells.append(_state_text(field, 30))
             lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
+    workspace_block = doc.get("workspaces") or {}
+    entries = workspace_block.get("entries") or []
+    if entries:
+        lines.append(
+            f"## workspaces ({workspace_block.get('emitted', len(entries))} shown · "
+            f"{workspace_block.get('held', 0)} held · {workspace_block.get('skipped', 0)} skipped)")
+        lines.append("")
+        lines.append("| workspace | id | status | panes | agents | lanes | shape | jj |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for entry in entries:
+            fields = entry.get("fields") or {}
+            identity = (fields.get("W-1") or {}).get("value") or {}
+            shape_field = fields.get("W-2") or {}
+            shape = shape_field.get("value") or {}
+            coverage = (fields.get("W-3") or {}).get("value") or {}
+            status_field = fields.get("W-4") or {}
+            jj = shape.get("jj") or {}
+            jj_text = " ".join(str(jj[key]) for key in
+                               ("jj_bookmark", "jj_change", "jj_status") if jj.get(key))
+            cells = [
+                _short(identity.get("label")),
+                _short(entry.get("key")),
+                _short(status_field.get("value")) if status_field.get("state") == "present"
+                else _state_text(status_field, 30),
+                _short(coverage.get("pane_count")),
+                _short(coverage.get("agent_panes")),
+                _short(coverage.get("emitted_lanes")),
+                _short(shape.get("kind")) if shape_field.get("state") == "present"
+                else _state_text(shape_field, 30),
+                _short(jj_text) if jj_text else "—",
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+        lines.append(
+            "workspace VCS is the workspace's own published identity (jj tokens and/or a git"
+            " worktree record). A git worktree in a colocated repo publishes no jj tokens and"
+            " is not a jj workspace.")
+        lines.append("")
     lines.append("## pending runtime-only metrics")
     lines.append("")
     for item in behold["runtime_only_pending"]:

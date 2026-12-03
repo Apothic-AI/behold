@@ -302,6 +302,7 @@ def generate(root: str, *, lanes: int = 61) -> dict[str, Any]:
         "agent": os.path.join(root, "agent"),
         "state": os.path.join(root, "state"),
         "repos": os.path.join(root, "repos"),
+        "worktrees": os.path.join(root, "worktrees"),
         "bg": os.path.join(root, "state", "pi-bg"),
     }
     for path in paths.values():
@@ -499,9 +500,10 @@ def generate(root: str, *, lanes: int = 61) -> dict[str, Any]:
             entry["tokens"] = tokens
         workspaces[workspace_id] = entry
 
-    def wt(name: str) -> dict[str, Any]:
+    def wt(name: str, *, linked: bool = False) -> dict[str, Any]:
         root_path = os.path.join(paths["repos"], name)
-        return {"checkout_path": root_path, "is_linked_worktree": False,
+        checkout = os.path.join(paths["worktrees"], name) if linked else root_path
+        return {"checkout_path": checkout, "is_linked_worktree": linked,
                 "repo_root": root_path, "repo_name": name,
                 "repo_key": os.path.join(root_path, ".git")}
 
@@ -574,8 +576,22 @@ def generate(root: str, *, lanes: int = 61) -> dict[str, Any]:
     ws("w1D", "delta-workspace", wt("alpha"))
     ws("w1E", "epsilon-workspace", wt("alpha"))
     ws("w1F", "zeta-workspace", wt("beta"))
-    ws("w1G", "eta-workspace", None, {"jj_bookmark": "master:: @n"})
+    ws("w1G", "eta-workspace", None,
+       {"jj_bookmark": "master:: @n", "jj_change": "@nuvwxyzabc", "jj_status": "*1"})
     ws("w1H", "theta-workspace", None)
+    # The three VCS shapes Behold must not conflate. w1I is a colocated jj workspace: it
+    # publishes jj tokens AND a git worktree. w1J is a linked git worktree: herdr's git
+    # identity only, no jj tokens, so it is NOT a jj workspace. w1K is an agentless jj
+    # workspace: a pane exists, no agent runs in it, so it has no lane.
+    ws("w1I", "colocated-workspace", wt("alpha"),
+       {"jj_bookmark": "master:: @c", "jj_change": "@colocated1"})
+    ws("w1J", "linked-worktree-workspace", wt("alpha", linked=True))
+    ws("w1K", "agentless-jj-workspace", None,
+       {"jj_bookmark": "master:: @k", "jj_change": "@agentless1", "jj_status": "*2"})
+    workspaces["w1K"]["agent_status"] = "unknown"
+    tabs["w1K:t1"] = {"tab_id": "w1K:t1", "workspace_id": "w1K", "label": "1"}
+    panes.append({"pane_id": "w1K:p1", "workspace_id": "w1K", "tab_id": "w1K:t1",
+                  "agent_status": "unknown", "label": None})
 
     # 1. alpha-leader: full happy path
     cwd = os.path.join(paths["repos"], "alpha")
@@ -939,6 +955,22 @@ def generate(root: str, *, lanes: int = 61) -> dict[str, Any]:
         "workspace_id": "w1Z", "label": "filler-workspace", "number": 99,
         "tab_count": filler_needed, "pane_count": filler_needed, "focused": False,
         "agent_status": "idle", "worktree": wt("beta")}
+
+    # The declared counts are derived from the records actually in the snapshot, the way
+    # herdr keeps them, so a workspace with a pane and no agent reads pane_count=1 /
+    # agent_panes=0 rather than carrying a placeholder count. The workspace status follows
+    # its agents the same way; a workspace with no agent keeps the status it was given.
+    for workspace_id, entry in workspaces.items():
+        entry["tab_count"] = sum(1 for tab in tabs.values()
+                                 if tab.get("workspace_id") == workspace_id)
+        entry["pane_count"] = sum(1 for pane in panes
+                                  if pane.get("workspace_id") == workspace_id)
+        statuses = [agent.get("agent_status") for agent in agents
+                    if agent.get("workspace_id") == workspace_id]
+        if statuses:
+            entry["agent_status"] = next(
+                (status for status in statuses if isinstance(status, str) and status != "idle"),
+                "idle")
 
     snapshot = {
         "protocol": 22,

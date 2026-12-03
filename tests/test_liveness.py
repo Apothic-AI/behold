@@ -99,6 +99,10 @@ class LaneFixture:
         self.child = 200
         self.status = "working"
         self.cpu_ticks = 1000
+        #: A jj workspace publishes jj tokens and no worktree record; its path comes from
+        #: the pane cwd. A git workspace uses the worktree record.
+        self.jj = False
+        self.worktree_record = True
         os.makedirs(self.proc_root)
         os.makedirs(self.worktree)
         os.makedirs(self.state_dir)
@@ -128,12 +132,17 @@ class LaneFixture:
             "agent": "pi", "agent_status": self.status, "agent_session": pin,
         }
         pane = dict(agent)
+        pane["cwd"] = self.worktree
+        workspace: dict[str, object] = {"workspace_id": "wT"}
+        if self.worktree_record:
+            workspace["worktree"] = {"checkout_path": self.worktree}
+        if self.jj:
+            workspace["tokens"] = {"jj_change": "@xjt", "jj_bookmark": "master:: @x"}
         return herdr.Snapshot(
             protocol=22,
             agents=[agent],
             panes=[pane],
-            workspaces=[{"workspace_id": "wT",
-                          "worktree": {"checkout_path": self.worktree}}],
+            workspaces=[workspace],
             tabs=[{"tab_id": "wT:t1"}],
             source="liveness-test-fixture",
             bytes=0,
@@ -183,6 +192,33 @@ class LivenessTests(unittest.TestCase):
 
     def _lane(self, daemon: liveness.LivenessDaemon) -> dict:
         return daemon.tick()["lanes"]["wT:p1"]
+
+    def test_a_git_workspace_still_uses_its_worktree_record(self) -> None:
+        lane = self._lane(self.fx.daemon())
+        self.assertEqual(lane["evidence"]["worktreePathSource"], "worktree.checkout_path")
+        self.assertEqual(lane["evidence"]["worktreePaths"], [self.fx.worktree])
+
+    def test_a_jj_workspace_uses_the_pane_cwd_for_its_activity_signal(self) -> None:
+        # A jj workspace publishes jj tokens and no worktree record. Without the fallback
+        # the worktree signal silently disappears and a lane writing files reads quiet.
+        self.fx.jj = True
+        self.fx.worktree_record = False
+        self.fx.set_session(self.fx.now - 7200)
+        lane = self._lane(self.fx.daemon())
+        self.assertEqual(lane["evidence"]["worktreePathSource"],
+                         "pane.cwd (jj workspace: no worktree record)")
+        self.assertEqual(lane["evidence"]["worktreePaths"], [self.fx.worktree])
+        self.assertLess(lane["evidence"]["worktreeAgeSeconds"], 60)
+        self.assertEqual(lane["state"], "working")
+
+    def test_a_plain_workspace_does_not_fall_back_to_a_pane_cwd(self) -> None:
+        # The fallback is for a jj workspace only: a git workspace whose worktree record is
+        # missing must report the gap, not scan a pane subdirectory and call it a checkout.
+        self.fx.worktree_record = False
+        lane = self._lane(self.fx.daemon())
+        self.assertNotIn("worktreePaths", lane["evidence"])
+        self.assertTrue(any(item.startswith("worktree: no workspace worktree path")
+                            for item in lane["missing"]))
 
     def test_frozen_session_with_live_pid_is_stuck(self) -> None:
         self.fx.set_session(self.fx.now - 7200)

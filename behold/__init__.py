@@ -14,5 +14,5 @@ snapshot path, atomically.
 
 from __future__ import annotations
 
-__all__ = ["cli", "field", "guard", "identity", "lane", "liveness", "procfs", "render", "session", "util", "watch"]
+__all__ = ["cli", "field", "guard", "identity", "lane", "liveness", "procfs", "render", "session", "util", "watch", "workspaces"]
 __version__ = "0.2.0-ft67"
