@@ -119,3 +119,148 @@ append an entry after landing a change. A few lines per entry, not an essay.
   a quiet session can be published as idle. Git worktrees are unaffected in either direction:
   R-2 for a reported worktree, R-5 `absent`, and `worktree.checkout_path` as the daemon path
   are pinned.
+
+## 2026-12-04 — The hold is a record-layer property, and the document says so (swarm-7oe)
+
+- **Date:** 2026-12-04
+- **Problem:** the roster withholds a held workspace's lanes (59/59 fields `held`, value `null`),
+  but `herdr agent read <pane id> --source visible` returns that pane's terminal text — mode, rooms,
+  profile. `held` therefore *looks* like containment and is not one. Nothing in the fields says
+  which fact a `held` value is, and the only thing preventing an accidental crossing was one call
+  site's predicate in the leader board, commented and tested in `67c52a928`.
+- **Change:** `behold.privacy.scope` is published in every roster document (`layer: "record"`,
+  what it is enforced in, what it is not — naming `herdr agent read` — the limit `values, not
+  existence`, and the list's single source). The Markdown rendition gains one line saying the same.
+  `tests/test_topology_privacy.py::test_the_privacy_block_states_where_the_holds_stop` asserts it.
+- **Why this approach:** the hold is this component's own constant
+  (`guard.DENIED_WORKSPACES` / `--deny-workspace`); herdr's tree has **0** references to any hold
+  concept, its `handle_agent_read` is resolve → lookup → `read_terminal_snapshot` with no policy
+  stage, and herdr already uses `panes[].held` for an unrelated *keeper* hold. So a transport
+  refusal is a new fail-able feature with a second policy source, not a bug fix, and it is the
+  herdr owner's and the operator's decision. Rejected: enforcing in the transport from here;
+  forbidding hand-built pane ids (the id is in `herdr api snapshot`); withholding the id from the
+  roster (kills the "a held lane cannot vanish silently" property for no gain). The follow-up worth
+  doing is the inverse — herdr owns the setting, behold reads it — so both layers agree by
+  construction.
+- **Tested:** full suite `tests/run-tests.sh`: `Ran 536 tests ... OK`, `PASSED` (535 before; the
+  new test is the +1, and it is listed by name in the run). Evidence for the decision, all
+  read-only: 34/49 lanes `held` at 59/59 fields under `--deny-workspace w17` with 68 denials and no
+  open attempt for a denied lane; `herdr agent read w17:p7T --source visible` serving a held pane's
+  footer (rc=0, 5125 B); `herdr agent read w2:p1A --lines 0` refusing only because that pane runs
+  no agent (`agent_not_found`, 0 bytes); pane content absent from `session.json` and both herdr
+  logs. The reserved pane's text was never read. Full record:
+  `docs/fleet-model/DECISION-held-workspace-scope-2026-12-04.md`.
+- **If reverted:** the roster goes back to implying containment it does not have, and the next
+  consumer that reads footers "for every row" crosses a held pane with every test still green.
+
+## 2026-12-05 — the held set is derived from herdr's published policy, not kept beside it (swarm-emdo)
+
+- **Problem:** the hold was this component's constant, enforced only in the roster's read path, so
+  the transport served the text the roster withheld — the finding the previous entry records. The
+  recommended follow-up there was to invert the source of truth rather than duplicate it, which
+  needed herdr to own a policy first.
+- **Change:** herdr now owns it (see `src/apps/herdr/DECISIONS.md`, same date) and publishes the
+  effective lists as `content_policy` in `herdr api snapshot`. `guard.Policy.adopt_content_policy`
+  **replaces** the denied sets with those published lists — including when they are empty — and the
+  roster and the liveness daemon both adopt it from the snapshot they already read, before the
+  admission map is built and before any lane path is opened. **One case deliberately does not
+  adopt:** a block whose `source` is `missing:<path>` — herdr has the concept but no policy
+  configured on this machine. That is not "the operator released everything", and it is not a
+  reason to drop this component's floor, because public workspace ids restart at `w1` per install
+  and what `w2` names here is a decision about this machine. The run says `used: legacy-constant`
+  *and* prints herdr's own `missing:` path, so both facts travel together. `behold.guard.DENIED_*` survive only
+  as a compatibility floor for a herdr too old to publish a policy; `behold.privacy.policy_source`
+  says which of the two was used (`used: "herdr"` with herdr's own `source: file:<path>`,
+  or `used: "legacy-constant"` when herdr reports `missing:<path>` or publishes no block). `--deny-workspace`/`--deny-pane` are now
+  unioned with either source, so an explicit flag can never be undone by the transport.
+  `behold.privacy.scope.layer` becomes `transport+record`, and the block names what is still not
+  covered: the client's own subscription stream, and any process running as the same uid.
+- **Why this approach:** the two layers agree by construction only if exactly one of them holds the
+  policy. Deriving from the snapshot also means no new child process, no new file read, and no new
+  credential — the capture this component already makes carries the answer. Rejected: keeping the
+  constant as a floor *and* using the published lists (a union cannot observe "herdr no longer
+  withholds this", so the constant stays the real policy while the document claims otherwise);
+  reading herdr's policy file directly (a second implementation of its format, and a second read
+  path that could disagree with the transport's own answer); and treating a snapshot without a
+  policy block as "nothing held" (that is the one direction that would silently unhold `w2` on a
+  machine running an older herdr).
+- **Fail closed, twice:** a snapshot whose `content_policy` carries `load_error` stops the run with
+  a source error (exit 3) rather than publishing a fleet state whose guardrail is down, and a
+  malformed published list is an error rather than a partial list (dropping an entry would widen
+  what is readable).
+- **Tested:** the full suite `tests/run-tests.sh`: `Ran 546 tests ... OK`, `PASSED` (536 before; the
+  new module adds 10, and the privacy-scope test was rewritten for the new statement).
+  `tests/test_content_policy.py` asserts both directions through the real CLI over a synthetic
+  topology: a published empty policy **unholds** the workspace the legacy constant held (the
+  inversion — the assertion a half-migration would fail); a published hold on a workspace this
+  component never knew about is honoured by the record layer; no policy block leaves the legacy
+  floor and says `used: legacy-constant`; an explicit `--deny-workspace` survives a published
+  policy; `load_error` and a malformed list each exit 3; and the `Policy` unit tests cover
+  idempotent adoption and CLI overrides across repeated ticks.
+- **If reverted:** the roster goes back to its own constant, which no longer matches what the
+  transport enforces the moment the operator changes `herdr policy` — the document would claim a
+  hold the server does not apply, or hide one it does.
+
+## 2026-12-04 — a per-lane pane-content hash for delta filters (swarm-5iz6)
+
+- **Date:** 2026-12-04
+- **Problem:** checkers re-read every lane's pane text on every run to decide what changed
+  (the Muse fleet check reads yellowstone-leader and every Yellowstone worker pane each
+  time, ~1.15M input tokens per run at a 15-minute cadence). Behold had no value a checker
+  could diff: its only hashing was mode-definition fingerprints, and `liveness.json` tracked
+  activity ages but no content.
+- **Change:** `behold/pane_content.py` (new): `read_visible(pane_id)` is one bounded,
+  one-shot `herdr agent read <pane> --source visible --format text` under a new guard
+  purpose (`herdr-pane-content-read`), and `content_hash(text)` is SHA-256 over the
+  normalised tail (`sha256:<64 hex>`). The roster gains lane field **`H-7`**; the daemon's
+  per-lane `evidence` gains `paneContentHash` + `paneContentHashState`
+  (`present`/`unknown`/`held`) and, when not present, `paneContentHashMarker:
+  "unreadable"` with a typed `paneContentHashReason` (and the `missing` entry). Both
+  surfaces use the same reader and the same construction, so a roster value and a daemon
+  value for the same content are equal.
+- **Why this input construction:** the hash is a **contract other checkers build on**, so
+  the only property that matters is that equal content means an equal value. Hence a
+  framing-free input — no pane id, tick, timestamp, pid or duration — and only invisible
+  chrome normalised (CRLF, ANSI escapes, trailing line padding, trailing blank lines). The
+  empty-string hash is deliberately never published: `""` has a perfectly valid
+  `sha256:` value, so an unreadable pane reports the `unreadable` marker (outside the
+  `sha256:` grammar, therefore uncollidable) with a state a consumer must branch on. Two
+  `unknown` ticks are not "unchanged".
+- **Why volatile content is normalised in exactly one place:** a working lane's tail carries
+  a ticking clock, a spinner and token counters; those are left in, because they are real
+  visible changes and a working lane is the one worth reading. The exception is pi's own
+  repeat badge: measured 2026-12-04 over 67 panes 90 s apart, the only non-working lane that
+  changed changed `×3` -> `×4` on `✕ Mode definitions changed … again ×N`, and six idle/done
+  lanes carried that counter. A counter that increments on an idle lane would make a delta
+  filter read it forever, so the badge is normalised to `×N` on lines starting with a
+  notification glyph — narrow on purpose: a changed message still changes the hash, and a
+  `×2` inside real output is untouched. Rejected: normalising all parenthesised durations or
+  the token counters (that would equate states a reader can distinguish), and normalising
+  `×N` everywhere rather than on notification lines (it would hide real output).
+- **Why the read is gated:** a snapshot-file run has no pane behind the topology, so `H-7`
+  there is `unknown` with "no live pane to hash" rather than a hash of a fixture; a
+  projection that does not name `H-7` reads no pane (the same cost rule as
+  `read_sessions`). Rejected: hashing the session JSONL tail the daemon already reads
+  (cheap, but it is not the visible content checkers see — a lane can be visually changed
+  with an unchanged tail, and the contract would be about the wrong artefact); hashing the
+  empty string for unreadable panes; and normalising clocks/spinners.
+- **Cost:** one pane read per lane per tick, measured 3.5 ms p50 / 5.8 ms max / 230 ms for
+  65 panes; the daemon tick moved 0.45 s → 0.65 s in-process on this machine. The roster
+  additionally records each read in the guard receipt (`herdr-pane-content-read`), so
+  `behold.guard.spawns` still answers "what ran".
+- **Tested:** new `tests/test_pane_content.py` (28 tests): stability across moment and pane
+  id; one-visible-character sensitivity; cosmetic normalisation; the exact argv; the
+  ticking-clock and token-counter cases pinned as *intended* change; unreadable as
+  exit/timeout/empty/malformed-id with no value; the daemon's evidence in present,
+  unreadable and held forms, two-tick stability and two-tick change, and that the hash does
+  not alter the liveness verdict; the roster field present/unknown/held; and the
+  repeat-badge normalisation both ways (badge count equal, message change different,
+  `×N` inside real output untouched). Full suite `tests/run-tests.sh`:
+  `Ran 575 tests ... OK`, `PASSED` (547 before; the new file adds 28). Live evidence,
+  2026-12-04: two daemon ticks 120 s apart, 69 lanes — 18 idle/done lanes held their value
+  byte for byte (five of them while their repeat badge sat at ×209), every changed lane was
+  working, and the roster's H-7 agreed with the daemon on all 18. A third tick pair
+  showed a lane that had just finished holding steady (`wE:p1` d9e4b47d… unchanged).
+- **If reverted:** checkers go back to reading every pane's text on every run. Any consumer
+  that has started diffing `H-7`/`paneContentHash` would see the field disappear rather
+  than a wrong value, which is the failure mode this field's state vocabulary is for.

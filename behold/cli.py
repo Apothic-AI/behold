@@ -34,7 +34,7 @@ from typing import Any, Callable, Sequence
 
 from . import cache as cache_mod
 from . import field as F
-from . import guard, identity, lane as lane_mod, render, util, watch
+from . import guard, identity, lane as lane_mod, pane_content, render, util, watch
 from . import admission
 from . import workspaces as workspaces_mod
 from .sources import Paths, SourceError, fleet_state, herdr, herdr_capture, pi_state, pil_roles, mode_composed
@@ -278,6 +278,11 @@ class Runner:
         #: no session at all.
         self.projection = render.parse_projection(fields=args.fields, summary=args.summary)
         self.read_sessions = self.projection is None or self.projection.needs_session
+        #: Whether a projection excluded H-7 (a cost decision, not a field state: the
+        #: projection itself omits the field; the reason only explains an H-7 that is
+        #: asked for by a filter on a projected run).
+        self.pane_content_projected_out = (
+            self.projection is not None and "H-7" not in self.projection.field_ids)
         #: Which lanes ``--lane`` resolved to, for the Markdown single-lane sections.
         self.lane_selection: lane_mod.LaneSelection | None = None
         self.cache_mode = _cache_mode(args, self.mode)
@@ -306,6 +311,12 @@ class Runner:
             self.snapshot = snapshot
         else:
             self.snapshot = self._load_snapshot()
+        # The holds come from the transport's own published content policy, not from this
+        # component's constant (swarm-emdo). This runs BEFORE the admission map and the
+        # cache's topology are built, so every refusal below is made with the same lists
+        # herdr enforces; a snapshot that publishes none leaves the legacy floor in place
+        # and the document records which of the two was used.
+        self._adopt_content_policy()
         # The admission map is built BEFORE the topology is cached: the cached topology
         # is filtered by the policy's holds and the map's placement, so a held
         # workspace's, a reserved tab's or a reserved pane's metadata is never written.
@@ -362,6 +373,21 @@ class Runner:
             at=util.iso(observed_at),
             source="file_mtime",
             source_epoch=mtime)
+
+    # -- the transport's content policy -------------------------------------------------
+
+    def _adopt_content_policy(self) -> None:
+        """Take the content policy the snapshot published, or keep the legacy floor.
+
+        An unreadable transport policy stops the run: herdr refuses every content read in
+        that state, and a roster that carried on would publish a fleet state whose
+        guardrail is down. Exit 3 (a source error) is the honest answer.
+        """
+        raw = self.snapshot.raw if isinstance(self.snapshot.raw, dict) else {}
+        try:
+            self.policy.adopt_content_policy(raw.get("content_policy"))
+        except guard.ContentPolicyError as exc:
+            raise SourceError(f"herdr-content-policy: {exc}") from exc
 
     def _capture_snapshot(self) -> herdr.Snapshot:
         """Capture the live topology with ``herdr api snapshot``.
@@ -587,7 +613,31 @@ class Runner:
             self.cache.close()
             self.cache = None
 
+    def pane_content_reader(self) -> tuple[Any, str]:
+        """The H-7 reader for this run, or ``None`` and the reason there is none.
+
+        Two conditions, both about honesty and cost: this must be a LIVE run whose
+        topology was captured from the running herdr (a fixture root or a snapshot file
+        has no pane behind the topology, so a hash there would describe the file), and a
+        projection must not have excluded H-7. A full live roster reads it; ``--summary``
+        does not.
+        """
+        if self.capture is None or self.mode != "live":
+            return None, lane_mod.PANE_CONTENT_NOT_READ
+        if self.pane_content_projected_out:
+            return None, (f"{lane_mod.SKIPPED_BY_PROJECTION}: the requested projection "
+                          "does not name H-7, so no pane tail was read")
+        return self._read_pane_content, ""
+
+    def _read_pane_content(self, pane_id: str) -> Any:
+        """One pane read, recorded in the guard receipt when a child actually ran."""
+        content = pane_content.read_visible(pane_id)
+        if content.spawned:
+            self.policy.record_spawn(pane_content.PURPOSE, pane_id)
+        return content
+
     def context(self) -> lane_mod.Context:
+        reader, pane_content_skip_reason = self.pane_content_reader()
         return lane_mod.Context(
             paths=self.paths,
             policy=self.policy,
@@ -603,6 +653,8 @@ class Runner:
             runtime_cache=self.cache,
             cache_freshness_s=cache_mod.DEFAULT_FRESHNESS_S,
             read_sessions=self.read_sessions,
+            pane_content=reader,
+            pane_content_skip_reason=pane_content_skip_reason,
         )
 
     def dependency_paths(self, built: list[Any]) -> list[str]:
@@ -880,8 +932,8 @@ def _run_daemon(args: argparse.Namespace, *,
             paths.proc_root = args.proc_root
 
     policy = guard.Policy(
-        denied_workspaces=guard.DENIED_WORKSPACES | frozenset(args.deny_workspace),
-        denied_panes=guard.DENIED_PANES | frozenset(args.deny_pane),
+        extra_workspaces=frozenset(args.deny_workspace),
+        extra_panes=frozenset(args.deny_pane),
     )
     config = liveness_mod.config_for_args(
         output_path=args.output,
@@ -1010,8 +1062,8 @@ def _run_roster(args: argparse.Namespace, *,
             "they are mutually exclusive\n")
         return EXIT_USAGE
     policy = guard.Policy(
-        denied_workspaces=guard.DENIED_WORKSPACES | frozenset(args.deny_workspace),
-        denied_panes=guard.DENIED_PANES | frozenset(args.deny_pane),
+        extra_workspaces=frozenset(args.deny_workspace),
+        extra_panes=frozenset(args.deny_pane),
     )
     with guard.enforce():
         runner = Runner(args, policy, clock=clock)

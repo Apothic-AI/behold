@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field as dc_field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import guard, session, util
+from . import guard, pane_content, session, util
 from .sources import Paths, herdr, herdr_capture, repo
 
 SCHEMA_VERSION = 1
@@ -147,6 +147,9 @@ class DaemonConfig:
     worktree_max_entries: int = DEFAULT_WORKTREE_MAX_ENTRIES
     worktree_deadline_s: float = DEFAULT_WORKTREE_DEADLINE_S
     process_info_timeout_s: float = DEFAULT_PROCESS_INFO_TIMEOUT_S
+    #: One pane's visible-content read (the content hash). Bounded like every other herdr
+    #: read: a hung pane read must not hold the whole tick.
+    pane_read_timeout_s: float = pane_content.DEFAULT_TIMEOUT_S
     thresholds: Thresholds = dc_field(default_factory=Thresholds.from_env)
 
     @classmethod
@@ -165,6 +168,8 @@ class DaemonConfig:
                 "BEHOLD_WORKTREE_DEADLINE_S", DEFAULT_WORKTREE_DEADLINE_S),
             process_info_timeout_s=_env_number(
                 "BEHOLD_PROCESS_INFO_TIMEOUT_S", DEFAULT_PROCESS_INFO_TIMEOUT_S),
+            pane_read_timeout_s=_env_number(
+                "BEHOLD_PANE_READ_TIMEOUT_S", pane_content.DEFAULT_TIMEOUT_S),
             thresholds=Thresholds.from_env(),
         )
 
@@ -495,6 +500,7 @@ class LivenessDaemon:
         config: DaemonConfig | None = None,
         snapshot_loader: Callable[[], herdr.Snapshot] | None = None,
         process_info_provider: Callable[[str], PaneProcess] | None = None,
+        pane_content_provider: Callable[[str], pane_content.PaneContent] | None = None,
         clock: Callable[[], float] = time.time,
         herdr_executable: str | None = None,
     ) -> None:
@@ -505,6 +511,12 @@ class LivenessDaemon:
         self.herdr_executable = herdr_executable
         self._snapshot_loader = snapshot_loader
         self._process_info_provider = process_info_provider
+        self._pane_content_provider = pane_content_provider
+        # A tick whose topology came from a file has no live pane behind it: a hash taken
+        # there would describe a fixture, not the lane, so the evidence says so instead.
+        self._pane_content_live = (
+            pane_content_provider is not None
+            or (snapshot_loader is None and not paths.snapshot))
         self._sessions: dict[str, SessionActivity] = {}
         self._memory: dict[str, _LaneMemory] = {}
 
@@ -535,6 +547,32 @@ class LivenessDaemon:
             pane_id,
             executable=self.herdr_executable,
             timeout_s=self.config.process_info_timeout_s,
+        )
+
+    def _pane_content(self, pane_id: str) -> pane_content.PaneContent:
+        """The pane's visible-content hash for this tick (swarm-5iz6).
+
+        This is evidence a consumer can diff, **not** a liveness signal: it never reaches
+        :func:`classify`. It is one bounded ``herdr agent read --source visible``, the
+        same one-shot spawn shape as the process-info read, and it is only attempted when
+        this tick actually has a live pane to read.
+        """
+        if self._pane_content_provider is not None:
+            return self._pane_content_provider(pane_id)
+        if not self._pane_content_live:
+            return pane_content.PaneContent(
+                pane_id=pane_id,
+                ok=False,
+                code="no-live-pane",
+                message=("this tick read a snapshot file; there is no live pane to read "
+                         "for a content hash"),
+                observed_at=util.iso(self.clock()),
+            )
+        return pane_content.read_visible(
+            pane_id,
+            executable=self.herdr_executable,
+            timeout_s=self.config.pane_read_timeout_s,
+            clock=self.clock,
         )
 
     def _session_activity(self, path: str) -> SessionActivity:
@@ -649,12 +687,22 @@ class LivenessDaemon:
         admitted, deny_reason = self.policy.admit_lane(workspace_id, pane_id, tab_id)
         if not admitted:
             evidence["admitted"] = False
+            # A held lane's content is never read. The marker is explicit so a delta
+            # filter can see the lane exists and that it was withheld, rather than
+            # treating a missing key as "changed" or, worse, as "unchanged".
+            evidence["paneContentHash"] = None
+            evidence["paneContentHashState"] = "held"
             return self._entry(
                 "unknown", now, evidence,
                 [f"lane held by policy: {deny_reason}"],
                 [f"admission: {deny_reason}"],
             )
         evidence["admitted"] = True
+
+        content = self._pane_content(pane_id)
+        evidence.update(content.evidence())
+        if not content.ok:
+            missing.append(f"paneContentHash: {content.code}")
 
         memory = self._memory.setdefault(pane_id, _LaneMemory())
 
@@ -831,6 +879,15 @@ class LivenessDaemon:
     def tick(self) -> dict[str, Any]:
         now = self.clock()
         snapshot = self._snapshot()
+        # The daemon's holds come from the transport's own published content policy, the
+        # same way the roster's do: a lane herdr refuses to serve content for must not be
+        # published as a measured lane. herdr is asked once per tick, so this follows
+        # that one answer rather than keeping a second policy beside it.
+        raw = snapshot.raw if isinstance(snapshot.raw, dict) else {}
+        try:
+            self.policy.adopt_content_policy(raw.get("content_policy"))
+        except guard.ContentPolicyError as exc:
+            raise LivenessError(f"herdr-content-policy:{exc}") from exc
         proc_root = self.paths.proc_root or "/proc"
         proc = ProcTable.scan(proc_root)
         worktree_cache: dict[str, WorktreeScan] = {}

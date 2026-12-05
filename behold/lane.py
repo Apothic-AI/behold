@@ -22,7 +22,7 @@ from typing import Any, Callable, Sequence
 
 from . import field as F
 from . import cache as cache_mod
-from . import guard, identity, procfs, session, util
+from . import guard, identity, pane_content, procfs, session, util
 from .sources import Paths, fleet_state, herdr, pi_state, repo
 
 HELD_REASON_PREFIX = "deny_pre_read_policy"
@@ -31,6 +31,20 @@ HELD_REASON_PREFIX = "deny_pre_read_policy"
 #: session-derived field. It is a distinct reason from "no session" and from "down": a
 #: lane whose session was not read is not a lane without a session.
 SKIPPED_BY_PROJECTION = "skipped_by_projection"
+
+#: H-7's reason when this run had no live pane to read. A snapshot-file run (a fixture, a
+#: stored capture) has no pane behind the topology, and a hash taken from a fixture would
+#: describe the fixture rather than the lane.
+PANE_CONTENT_NOT_READ = (
+    "pane content is read only on a run that captured a live topology; this run read a "
+    "snapshot file, so there is no live pane to hash")
+
+#: H-7's source and method, stated with every value so a consumer can recompute it.
+PANE_CONTENT_SOURCE = "herdr agent read <pane> --source visible --format text"
+PANE_CONTENT_METHOD = (
+    "sha256 over the normalised visible tail (CRLF -> LF, ANSI escapes removed, trailing "
+    "spaces/tabs stripped per line, trailing blank lines dropped, UTF-8); the input "
+    "carries no pane id, tick, timestamp or duration")
 
 
 class LaneSelectorError(ValueError):
@@ -185,6 +199,12 @@ class Context:
     #: projection names no session-derived field; every session-derived field then stays
     #: ``unknown`` with :data:`SKIPPED_BY_PROJECTION` as its reason.
     read_sessions: bool = True
+    #: A pane visible-content reader (``pane_id -> PaneContent``). ``None`` means this run
+    #: did not read pane content: either there is no live pane behind the topology, or the
+    #: projection did not ask for H-7. H-7 then states which, instead of publishing a hash
+    #: of nothing.
+    pane_content: Any = None
+    pane_content_skip_reason: str = PANE_CONTENT_NOT_READ
     #: One parse per session file per run, keyed by resolved path: a session can be named
     #: twice by one lane (pin + lane record, two spellings of one file) and shared by two
     #: lanes, and neither is a reason to parse it twice.
@@ -229,6 +249,38 @@ class Context:
 
 def _add(fields: dict[str, F.Field], f: F.Field) -> None:
     fields[f.key] = f
+
+
+def _content_hash_field(ctx: "Context", pane_id: str | None) -> F.Field:
+    """H-7: the visible pane tail's content hash (swarm-5iz6).
+
+    The value is ``sha256:<hex>``. An unreadable pane is ``unknown`` with a typed reason
+    and **no value** — never the hash of an empty pane, and never the empty string. A
+    consumer may compare two values only when both states are ``present``; two
+    ``unknown`` ticks are not evidence that nothing changed.
+    """
+    if pane_id is None:
+        return F.absent("H-7", "agent has no pane_id, so there is no pane to read",
+                        source=PANE_CONTENT_SOURCE)
+    if ctx.pane_content is None:
+        return F.unknown("H-7", ctx.pane_content_skip_reason, source=PANE_CONTENT_SOURCE)
+    try:
+        content = ctx.pane_content(pane_id)
+    except Exception as exc:  # a reader failure is a field state, not a lost roster
+        return F.error("H-7", f"pane content reader failed: {exc.__class__.__name__}",
+                       source=PANE_CONTENT_SOURCE)
+    if content.ok and content.digest:
+        return F.derived(
+            "H-7", content.digest, PANE_CONTENT_METHOD,
+            source=PANE_CONTENT_SOURCE, observed_at=content.observed_at,
+            note=("content hash of the visible pane tail; equal value means equal visible "
+                  "content (volatile tail content such as a ticking clock or a spinner is "
+                  "preserved, so a working lane's hash moves)"))
+    reason = f"{content.code}: {content.message}" if content.message else str(content.code)
+    return F.unknown(
+        "H-7", reason, source=PANE_CONTENT_SOURCE, observed_at=content.observed_at,
+        note=(f"no hash was read ({pane_content.UNREADABLE_MARKER}); this is not the hash "
+              "of an empty pane, and it must not be compared as one"))
 
 
 def _value(fields: dict[str, F.Field], key: str, default: Any = None) -> Any:
@@ -372,6 +424,12 @@ def build_lane(agent: dict[str, Any], ctx: Context) -> BuiltLane:
                                source="snapshot agents[].cwd", observed_at=ctx.as_of_iso))
     else:
         _add(fields, F.absent("H-6", "agent has no cwd", source="snapshot agents[].cwd"))
+
+    # -- H-7: visible pane content hash (swarm-5iz6) --------------------------------
+    # The one field that describes the pane TAIL rather than a store behind it. It is
+    # evidence for a delta filter, so its contract is equality: equal visible content =>
+    # equal value, with the unreadable case carrying its own state instead of a hash.
+    _add(fields, _content_hash_field(ctx, pane_id))
 
     # -- identity: which session is this lane's, validated --------------------------
     started = time.perf_counter()
@@ -717,7 +775,7 @@ def _no_session_reason(ident: identity.Identity, ctx: Context) -> str:
     return reason
 
 _ALL_FIELD_KEYS = (
-    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6",
+    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6", "H-7",
     "P-1", "P-2", "P-3", "P-4", "P-5", "P-6", "P-7", "P-8", "P-9", "P-10", "P-11", "P-12",
     "T-1", "T-2", "T-3", "T-4", "T-5", "T-6", "T-7", "T-8",
     "R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7",

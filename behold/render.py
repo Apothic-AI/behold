@@ -45,7 +45,7 @@ RUNTIME_ONLY_PENDING = (
 #: Every field id the roster can emit, in display order. A projection is validated
 #: against this list: a mistyped id is a usage error, never a silently missing field.
 FIELD_IDS = (
-    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6",
+    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6", "H-7",
     "P-1", "P-2", "P-3", "P-4", "P-5", "P-6", "P-7", "P-8", "P-9", "P-10", "P-11", "P-12",
     "T-1", "T-2", "T-3", "T-4", "T-5", "T-6", "T-7", "T-8",
     "R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7",
@@ -66,7 +66,7 @@ LANE_KEYS = ("key", "handles", "admission", "identity")
 #: this set so the session is read. Reading a session costs time; guessing at a field's
 #: provenance costs the report its honesty.
 SESSION_FREE_FIELDS = frozenset({
-    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6",
+    "H-1", "H-2", "H-3", "H-4", "H-5", "H-6", "H-7",
     "R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7",
     "C-1", "C-2",
     "M-5", "M-6",
@@ -410,6 +410,7 @@ def document(
             "privacy": {
                 "rules": {
                     "held_workspaces": sorted(ctx.policy.denied_workspaces),
+                    "held_tabs": sorted(ctx.policy.denied_tabs),
                     "reserved_panes": sorted(ctx.policy.denied_panes),
                     "denied_path_markers": list(ctx.policy.denied_path_markers),
                     "counts_and_paths_only": True,
@@ -420,6 +421,48 @@ def document(
                         "env-var values other than the single allowlisted profile key",
                     ],
                 },
+                # Where the holds above actually hold, and where they do not. A withheld
+                # value and an unreadable pane are different facts, and the difference is
+                # invisible from the fields alone: a held lane's fields are `held` because
+                # THIS process refused to read them, not because the pane cannot be read.
+                # Stated in the document rather than only in prose, because the guarantee a
+                # consumer may rely on has to travel with the document it is reading
+                # (swarm-7oe; measured 2026-12-04: 60/60 fields `held` for a held lane, and
+                # `herdr agent read <that pane id>` answers with the pane's terminal text).
+                "scope": {
+                    "layer": "transport+record",
+                    "enforced_in": (
+                        "herdr's own content doors: agent.read, pane.read (which is also "
+                        "what `herdr api wait` polls), pane.selection_read, "
+                        "pane.copy_search and pane.edit_scrollback answer "
+                        "`content_withheld` for an id the operator's content policy names; "
+                        "and this process's own reads (the record layer), where no session, "
+                        "state or process path is opened for a held lane, its fields are "
+                        "emitted as `held`, and the cached topology and the spool ingest "
+                        "refuse it before a file is opened"),
+                    "not_enforced_in": (
+                        "the client's own subscription stream, which is how the operator "
+                        "sees their own screen, and any process running as the same uid: "
+                        "the API socket is 0600 and every lane runs as one user, so this is "
+                        "a guardrail among cooperating tools and not a sandbox"),
+                    "withholds": (
+                        "values, not existence: a held pane's id is published by `herdr api "
+                        "snapshot` panes[], and a held workspace whose pane runs no agent "
+                        "has no lane record at all (only this document's workspaces.held "
+                        "count names it)"),
+                    "source": (
+                        "herdr's content policy, published as the snapshot's "
+                        "`content_policy`: the operator's file at "
+                        "$XDG_CONFIG_HOME/herdr/content-policy.json, or herdr's built-in "
+                        "default while no file exists. This run replaces its held set with "
+                        "that one, so the two layers agree by construction; only a herdr "
+                        "that publishes no policy at all leaves this component's legacy "
+                        "constant in place, and privacy.policy_source says which was used"),
+                },
+                # Which of the two sources above is in force for this run. Without it a
+                # consumer would read "herdr publishes nothing here" and "this herdr is too
+                # old to publish anything" as the same fact (swarm-emdo).
+                "policy_source": ctx.policy.policy_source(),
                 "denials": guard_receipt.get("denials", {}),
             },
             "runtime_only_pending": list(RUNTIME_ONLY_PENDING),
@@ -539,12 +582,21 @@ def to_markdown(doc: dict[str, Any], *, full: bool = False,
         f"panes {behold['snapshot']['panes']} · workspaces {behold['snapshot']['workspaces']}"
     )
     denials = behold["privacy"]["denials"]
+    scope = (behold["privacy"].get("scope") or {})
     lines.append(
         "privacy: counts and paths only · held workspaces "
         f"{', '.join(behold['privacy']['rules']['held_workspaces'])} · reserved panes "
         f"{', '.join(behold['privacy']['rules']['reserved_panes'])} · denials "
         f"{json.dumps(denials, sort_keys=True)}"
     )
+    if scope:
+        # The hold is a property of these fields, not of the panes: a reader who takes the
+        # markdown for a containment guarantee has to be told so here, in one line.
+        lines.append(
+            f"privacy scope: {scope.get('layer')} layers · the hold withholds values, not "
+            "existence · policy from "
+            f"{((behold['privacy'].get('policy_source') or {}).get('used')) or 'unknown'}"
+        )
     cache = behold.get("cache") or {}
     if cache.get("enabled"):
         snapshot = cache.get("snapshot") or {}

@@ -149,7 +149,8 @@ class LaneFixture:
             duration_ms=0.0,
         )
 
-    def daemon(self, *, provider=None) -> liveness.LivenessDaemon:
+    def daemon(self, *, provider=None, pane_content_provider=None,
+               snapshot_override=None) -> liveness.LivenessDaemon:
         paths = Paths(root=None)
         paths.snapshot = None
         paths.proc_root = self.proc_root
@@ -173,8 +174,9 @@ class LaneFixture:
             policy=guard.Policy(),
             paths=paths,
             config=config,
-            snapshot_loader=self.snapshot,
+            snapshot_loader=snapshot_override or self.snapshot,
             process_info_provider=provider,
+            pane_content_provider=pane_content_provider,
             clock=lambda: self.now,
         )
 

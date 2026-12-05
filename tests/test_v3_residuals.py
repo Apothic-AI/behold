@@ -387,7 +387,7 @@ class TestHonesty(unittest.TestCase):
 
     def test_field_id_count_is_unique_and_matches_the_ledger(self):
         per_lane = {k for lane in self.doc["lanes"] for k in lane["fields"]}
-        self.assertEqual(len(per_lane), 59, sorted(per_lane))
+        self.assertEqual(len(per_lane), 60, sorted(per_lane))
         # The workspace block carries its own ids; they are deliberately not lane fields,
         # because a workspace with no agent pane has no lane to carry them.
         workspace_ids = {k for entry in self.doc["workspaces"]["entries"]
@@ -397,9 +397,9 @@ class TestHonesty(unittest.TestCase):
         ledger = os.path.join(ROOT, "FIELD-LEDGER.md")
         with open(ledger, encoding="utf-8") as fh:
             text = fh.read()
-        self.assertIn("60 lane/global field ids", text)
-        self.assertIn("64 unique ids", text)
-        self.assertIn("59 per-lane", text)
+        self.assertIn("61 lane/global field ids", text)
+        self.assertIn("65 unique ids", text)
+        self.assertIn("60 per-lane", text)
 
     def test_e1_does_not_promise_exact_extension_inventory(self):
         lane = lanes(self.doc)["w1A:p1"]

@@ -183,6 +183,70 @@ The published map is keyed by **pane id** (`w89:p1`); each entry's `evidence.pan
 it and `evidence.workspaceId` carries the workspace. See the design at
 `~/.local/state/yellowstone/behold-liveness/design.md` for the consumer contract.
 
+### The pane content hash (`H-7` and `liveness.json`)
+
+A checker that wants to know whether a lane changed should not have to read the lane's
+pane text to find out. Behold publishes one **content hash per lane** so a delta filter
+can compare a short value and read the pane only when the value moved:
+
+* the **roster** carries it as `H-7` — `sha256:<64 lowercase hex>` — on the same lane
+  record as the other fields;
+* the **liveness daemon** carries it in each lane's `evidence` in `liveness.json` as
+  `paneContentHash` plus `paneContentHashState` (`present` | `unknown` | `held`), and a
+  non-present state also adds `paneContentHashMarker: "unreadable"` and a typed
+  `paneContentHashReason` (the same reason appears in the lane's `missing` list).
+
+The cheapest way for a checker to use it is a projection, which reads no session file:
+
+```sh
+behold roster --fields key,handles,H-7          # one hash per lane, sessions not parsed
+```
+
+A full roster and a live daemon tick both compute it; `--summary` deliberately does not
+(name `H-7` explicitly when you want it), and a projection that omits it reads no pane.
+
+**What is hashed.** The bytes `herdr agent read <pane> --source visible --format text`
+prints — the viewport the reader actually sees — after removing only invisible chrome:
+CRLF becomes LF, ANSI escape sequences are dropped, trailing spaces/tabs are stripped from
+each line, pi's repeat badge (`✕ … ×208`) becomes `×N` on notification lines, trailing
+blank lines are dropped, and the result is UTF-8 encoded and hashed with SHA-256. Nothing about the pane, the tick, a timestamp, a pid or a duration enters
+the input. That is the **stability contract**: identical visible content yields the
+identical value across daemon ticks and roster invocations, which is what makes equality
+mean something. The exact construction is stated in `method` on the field, so a consumer
+never has to reverse-engineer it.
+
+**Unreadable is not a hash.** A pane behold could not read yields no value:
+`paneContentHashState: "unknown"` (or `held` for a lane the policy refused), value
+`null`, marker `unreadable`, and a typed reason (`herdr-exit-1`, `herdr-timeout`,
+`herdr-empty-content`, `no-live-pane`, ...). In the roster that is the usual `unknown`
+state with a `reason`. It is deliberately **not** the hash of the empty string, which is a
+perfectly valid `sha256:` value a consumer could mistake for "unchanged"; and the marker
+cannot collide with a real value because every real value begins with `sha256:`. A delta
+filter must branch on the state: **two `unknown` results are not evidence that nothing
+changed.**
+
+**Volatile content: one normalisation, everything else preserved.** A working lane's tail
+contains a ticking clock (`(39s)` → `(2m0s)`), a spinner frame (`⠦` → `⠋`), token counters
+and a live status line. Those are real visible changes, so they move the hash: normalising
+a clock would equate two states a reader can distinguish and would hide the transition the
+filter exists to catch, and a *working* lane is the one a checker wants to look at anyway.
+The one volatile element measured on lanes that were **not** working is pi's own repeat
+badge — six idle/done lanes carried `✕ Mode definitions changed … again ×208` and the
+counter incremented with nothing else changing (measured 2026-12-04, 67 panes over 90 s:
+four `working` lanes changed real output, one idle lane started working, and one `done` lane
+changed only `×3` → `×4`). That badge is normalised to `×N` on lines that begin with a
+notification glyph (`✕ ◇ ✓ ⚠`), and nothing else is: a changed message still changes the
+hash, and a `×2` inside real output is left alone.
+
+**Cost.** One `herdr agent read --source visible` per lane per tick — measured 3.5 ms
+p50, 5.8 ms max, ~4 KB per pane, 230 ms for 65 panes on this machine — against the
+checker's alternative of pulling every pane's text into its own context. The daemon's tick
+moved from ~0.45 s to ~0.65 s on the same machine (65 lanes, 2026-12-04). It is read **only
+when the topology came from a live capture**: a `--snapshot FILE` or fixture run reports
+`unknown` with "no live pane to hash" instead of hashing a fixture, and a projection that
+does not name `H-7` reads no pane at all. Like every other value from the daemon, it is
+subject to the 90-second consumer freshness contract above.
+
 ---
 
 ## Install
@@ -1135,7 +1199,7 @@ Every field is the same shape. This is a real `P-7` record from the fixture flee
 | `held` | refused before any path was opened (held workspace, reserved tab, reserved pane) | no |
 | `withheld` | class-2 content exists and is deliberately not exported | no |
 
-A field is never silently dropped. Every one of the 59 per-lane codes is always present in
+A field is never silently dropped. Every one of the 60 per-lane codes is always present in
 `fields`, either with a value or with a state and a reason.
 
 ### Field classes
@@ -1300,14 +1364,14 @@ And the per-lane detail section (`--full` or `--lane`):
 
 ## The field ledger
 
-**58 unique field ids**: 57 per lane, plus `M-4`, which is global only and is never a lane
+**61 unique field ids**: 60 per lane, plus `M-4`, which is global only and is never a lane
 field. The tables below cover every one of them.
 
 ### Coverage at a glance
 
 | Family | Lane ids | Emitted with a value | Always `unknown` | Always `withheld` (class 2) | Runtime-only / deferred |
 |---|---|---|---|---|---|
-| H herdr topology | 6 | 6 | none | none | none |
+| H herdr topology | 7 | 7 | none | none | none |
 | P pi session and model | 11 | 11 | none | none | none |
 | T tokens, context, performance | 8 | 7 | `T-8` | none | `T-8` |
 | R repository | 7 | 2 (`R-5`, `R-7`) | `R-1` `R-2` `R-3` `R-4` `R-6` | none | none |
@@ -1319,7 +1383,7 @@ field. The tables below cover every one of them.
 | S skills and prompts | 4 | 2 (`S-1`, `S-3`) | none | `S-2` `S-4` | none |
 | J monitors and jobs | 3 | 2, last-observed only | `J-3` | none | `J-1` `J-2` `J-3` |
 | B beads | 2 | 1 (`B-1`) | none | `B-2` | none |
-| **Total** | **57 lane ids + `M-4` = 58** | **46** | **8** | **5** | **6 items** |
+| **Total** | **60 lane ids + `M-4` = 61** | **47** | **8** | **5** | **6 items** |
 
 "Always unknown" means the field can never carry a value in this tranche. "Emitted" means
 the field carries a value under normal conditions; every field can also be `absent`,
@@ -1333,7 +1397,9 @@ below describe what the code returns today.
 
 ### H: herdr topology
 
-All six come from the one snapshot read the whole roster is built on.
+`H-1`..`H-6` come from the one snapshot read the whole roster is built on. `H-7` is the
+one field that describes the pane *tail* rather than a store behind it, so it is read on
+demand (see [pane content hash](#the-pane-content-hash-h-7-and-livenessjson)).
 
 | Code | Field | What it means | Source | States |
 |---|---|---|---|---|
@@ -1343,11 +1409,13 @@ All six come from the one snapshot read the whole roster is built on.
 | `H-4` | pane name + winning layer | The name of the lane, and which snapshot layer produced it | `tabs[].label` → `agents[].name` → `agents[].display_agent` → `panes[].label` → `agents[].terminal_title_stripped` | `present`, `absent` |
 | `H-5` | status + sequence numbers | The status string herdr reported, verbatim, plus `state_change_seq`, `completion_seq`, `interactive_ready` and `restore_error` | `panes[].agent_status` then `agents[].agent_status` | `present`, `unknown` |
 | `H-6` | cwd vs foreground cwd | The lane's working directory and the shell's foreground directory | `snapshot agents[].cwd`, `foreground_cwd` | `present`, `divergent`, `absent` |
+| `H-7` | visible pane content hash | `sha256:<64 hex>` over the visible pane tail, so a checker can tell an unchanged lane from a changed one without reading the text | `herdr agent read <pane> --source visible --format text` | `present`, `unknown`, `absent`, `held`, `error` |
 
 `H-4` names its winner: the `source` is the layer that answered and the `note` repeats it
 as `winning layer: <layer>`. `H-5` keeps `done` as a legitimate herdr value rather than
 reading it as a claim that the work finished, and its `note` lists the sub-values herdr did
-not report. `H-6` is `divergent` when the two realpaths differ.
+not report. `H-6` is `divergent` when the two realpaths differ. `H-7` is documented in its
+own section below, because its contract is what other checkers depend on.
 
 ### P: pi session and model
 
@@ -1971,7 +2039,8 @@ Suites and their sizes:
 | `test_watch` | 8 | bounded invalidation, rotation, process exit, events-only semantics |
 | `test_incarnation` | 6 | the disposable pi session fixture, the process race on one inbox, the late reporter end to end |
 | `test_bench` | 6 | measured p50/p95 against the budget targets |
-| **Total** | **436** | |
+| `test_pane_content` | 26 | the content hash contract: stability across moment and pane, one-character sensitivity, chrome-only normalisation, the unreadable marker, the volatile-clock decision, the daemon evidence and the roster field |
+| **Total (this table)** | **462** | the suite prints its own run total; this table is per-file counts and omits some files, so it is not that total |
 
 Four rules the suite keeps:
 
@@ -2015,6 +2084,8 @@ behold/identity.py          pin + pane-matched lane record + the /proc cross-che
 behold/session.py           JSONL tree, active-branch chain, derived aggregates; load_tail
                             for the daemon's bounded terminal-fact read
 behold/liveness.py          the optional daemon: four signals, classification, atomic publish
+behold/pane_content.py      the visible pane tail's content hash: one bounded herdr read,
+                            chrome-only normalisation, the unreadable marker, SHA-256
 behold/procfs.py            pid triple, allowlisted environment read
 behold/lane.py              one lane record: every operator field id
 behold/workspaces.py        the top-level workspaces block: one typed record per admitted

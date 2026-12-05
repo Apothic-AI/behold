@@ -78,9 +78,53 @@ REPO_ADAPTER_NOT_ISOLATED = "repo-adapter-not-isolated"
 #: Held workspace, reserved tab and reserved pane. A real topology is
 #: (workspace, tab, pane), so the tab is denied as well: `wE:t19` is a tab, not a pane id,
 #: and a pane inside it must be refused even though its own id looks unrelated.
+#:
+#: **These are a compatibility floor, not the source of truth (swarm-emdo).** The hold is
+#: herdr's: herdr owns a content policy it enforces on its own content doors and publishes
+#: in `herdr api snapshot` (see `behold.privacy.policy_source` in every roster document).
+#: A run derives its held set from that publication, so the two layers cannot disagree.
+#: The constants below apply only in the one case where the snapshot publishes no policy
+#: at all - a herdr older than the concept - and the document then says
+#: `used: "legacy-constant"` rather than pretending the transport agrees.
 DENIED_WORKSPACES: frozenset[str] = frozenset({"w2"})
 DENIED_TABS: frozenset[str] = frozenset({"wE:t19"})
 DENIED_PANES: frozenset[str] = frozenset({"wE:t19"})
+
+#: Where a run's held set came from. Published, because a consumer that cannot tell the
+#: two apart would read "herdr publishes nothing here" and "this herdr is too old to
+#: publish anything" as the same fact.
+POLICY_SOURCE_HERDR = "herdr"
+POLICY_SOURCE_LEGACY = "legacy-constant"
+
+
+class ContentPolicyError(ValueError):
+    """The snapshot's content policy refuses reads, or cannot be read.
+
+    Raised rather than tolerated: if herdr says its own policy is unreadable, then every
+    content read on that machine is being refused, and a roster that carried on would be
+    publishing from a fleet whose guardrail is down. The run stops (exit 3, a source
+    error) instead of reporting a state it cannot stand behind.
+    """
+
+
+def _published_ids(block: dict[str, Any], key: str) -> frozenset[str]:
+    """One published id list, validated.
+
+    A published list is only usable as a hold if every entry is an id. Silently dropping
+    a malformed entry would widen the set of readable panes, so a malformed entry is an
+    error: the transport and this run would otherwise disagree about the same document.
+    """
+    value = block.get(key)
+    if not isinstance(value, (list, tuple)):
+        raise ContentPolicyError(
+            f"snapshot content_policy.{key} is not a list: {type(value).__name__}")
+    ids: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ContentPolicyError(
+                f"snapshot content_policy.{key} contains a non-id entry: {entry!r}")
+        ids.add(entry.strip())
+    return frozenset(ids)
 
 #: A pane id is a handle shaped like `w1K:p37`. Anything else is not a pane id and must not
 #: be treated as one (the V2 check admitted `NOT_A_PANE`).
@@ -131,6 +175,82 @@ class Policy:
     #: every path the funnel attempted, so a test can assert zero attempts for a denial
     open_attempts: list[str] = dc_field(default_factory=list)
     denial_counts: dict[str, int] = dc_field(default_factory=dict)
+    #: Ids the operator passed on the command line. They are unioned with whichever
+    #: source is in force, so an explicit ``--deny-workspace`` cannot be overridden by
+    #: the transport's own policy.
+    extra_workspaces: frozenset[str] = frozenset()
+    extra_tabs: frozenset[str] = frozenset()
+    extra_panes: frozenset[str] = frozenset()
+    #: Where the three denied sets above came from: :data:`POLICY_SOURCE_HERDR` once a
+    #: snapshot published the transport's own content policy, otherwise
+    #: :data:`POLICY_SOURCE_LEGACY` (this component's constant, used only when the
+    #: transport published none).
+    held_source: str = POLICY_SOURCE_LEGACY
+    #: The transport's description of the policy it published — ``file:<path>`` or
+    #: ``missing:<path>``. ``None`` while no snapshot has published one.
+    herdr_source: str | None = None
+
+    # -- the transport's own content policy --------------------------------------------
+    def adopt_content_policy(self, block: object) -> None:
+        """Derive this run's holds from the content policy the snapshot published.
+
+        This is the inversion swarm-emdo asked for. herdr enforces content refusal at its
+        own doors and publishes the lists it enforces in ``herdr api snapshot``; a run
+        that kept its own constant would be a second policy that could drift from the
+        one actually in force. So the published lists *replace* the constant, including
+        when they are empty — that is the only way "herdr no longer withholds this" can
+        be observed here at all.
+
+        Three cases, each distinguishable in the document:
+
+        * a published block — the lists replace the constant and ``held_source`` says
+          ``herdr``;
+        * no block at all — a herdr older than the concept: the constant stays the floor
+          and ``held_source`` says ``legacy-constant``, so nobody mistakes agreement for
+          something that was never checked;
+        * a block carrying ``load_error`` — herdr is refusing **every** content read
+          because its own policy is unreadable. That is raised, not tolerated: the run
+          stops rather than publishing a fleet state it cannot stand behind.
+        """
+        if block is None:
+            self.held_source = POLICY_SOURCE_LEGACY
+            self.herdr_source = None
+            self._record(
+                "content-policy",
+                "snapshot-published-none: holds are this component's legacy constant")
+            return
+        if not isinstance(block, dict):
+            raise ContentPolicyError(
+                f"snapshot content_policy is not an object: {type(block).__name__}")
+        error = block.get("load_error")
+        if error:
+            raise ContentPolicyError(
+                "herdr refuses every content read because its content policy cannot be "
+                f"read: {error}")
+        source = block.get("source")
+        source_text = source.strip() if isinstance(source, str) else ""
+        if source_text.startswith("missing:"):
+            # herdr has the concept but no policy configured on this machine. That is
+            # NOT "the operator released everything", and it is not a reason to drop
+            # this component's floor: public workspace ids restart at w1 per install, so
+            # what "w2" names here is a decision about this machine, made here.
+            self.held_source = POLICY_SOURCE_LEGACY
+            self.herdr_source = source_text
+            self._record(
+                "content-policy",
+                f"herdr-policy-unconfigured source={source_text}: holds are this "
+                "component's legacy constant")
+            return
+        self.denied_workspaces = _published_ids(block, "withheld_workspaces") | self.extra_workspaces
+        self.denied_tabs = _published_ids(block, "withheld_tabs") | self.extra_tabs
+        self.denied_panes = _published_ids(block, "withheld_panes") | self.extra_panes
+        self.herdr_source = source_text or None
+        self.held_source = POLICY_SOURCE_HERDR
+        self._record(
+            "content-policy",
+            f"herdr source={self.herdr_source or 'unstated'} "
+            f"workspaces={len(self.denied_workspaces)} tabs={len(self.denied_tabs)} "
+            f"panes={len(self.denied_panes)}")
 
     # -- lane admission ----------------------------------------------------------------
     def admit_lane(
@@ -203,9 +323,22 @@ class Policy:
             "denied_tabs": sorted(self.denied_tabs),
             "denied_panes": sorted(self.denied_panes),
             "denied_path_markers": list(self.denied_path_markers),
+            "policy_source": self.policy_source(),
             "denials": dict(sorted(self.denial_counts.items())),
             "open_attempts": len(self.open_attempts),
             "events": len(self.events),
+        }
+
+    def policy_source(self) -> dict[str, Any]:
+        """Where the held set came from, published beside the sets themselves."""
+        return {
+            "used": self.held_source,
+            "herdr": self.herdr_source,
+            "cli_overrides": {
+                "workspaces": sorted(self.extra_workspaces),
+                "tabs": sorted(self.extra_tabs),
+                "panes": sorted(self.extra_panes),
+            },
         }
 
 
@@ -250,6 +383,11 @@ SPAWN_PERMIT_PURPOSES: tuple[str, ...] = (
     # same read-only shape as the snapshot capture: one exact argv, one shot, no shell.
     # A pid read from a stored record is the defect this replaces.
     "herdr-pane-process-info",
+    # swarm-5iz6: one pane's VISIBLE terminal text, which is what the content hash is
+    # taken over. Same shape as process-info: one exact argv per lane per read, one shot,
+    # no shell, and the argv is composed here from a validated pane id — it is a content
+    # read of a pane the policy already admitted, never a way to run anything else.
+    "herdr-pane-content-read",
     # FT-91: the mode composition digest must be computed by pi-modes own fingerprint,
     # and the only way to call it is the owner-side script. One exact argv per call,
     # one shot, purpose recorded in the guard event log — the same shape as the snapshot

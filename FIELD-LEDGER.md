@@ -19,6 +19,28 @@ not the field contract:
 * the first roster's behaviour is documented: it publishes the map, the lanes pick it up
   on their next tick, and the observation reaches the **next** roster run.
 
+**V13 is the pane-content hash (swarm-5iz6).** One new lane field, `H-7`, and a count
+change that follows from it: **61 lane/global ids** (**60 per-lane** plus the global-only
+`M-4`), **65 unique ids** with the four workspace-only `W-1`..`W-4`. `H-7` is
+`sha256:<64 hex>` over the *visible pane tail* (`herdr agent read <pane> --source visible
+--format text`) after invisible chrome is removed — CRLF normalised, ANSI escapes
+stripped, trailing spaces/tabs stripped per line, the pi repeat badge
+(`✕ … ×208`) normalised to `×N` on notification lines, trailing blank lines
+dropped — and nothing else: no pane id, tick, timestamp or duration enters the input, which is what
+makes equal visible content produce an equal value across daemon ticks and roster runs.
+An unreadable pane is `unknown` with a typed reason and **no value** (never the hash of
+the empty string, which is a perfectly valid `sha256:` value a consumer could mistake for
+"unchanged"). Volatile tail content — a ticking clock, a spinner frame, a token counter —
+is deliberately **preserved**: it is a real visible change, so a working lane's hash
+moves and an idle/done lane's does not. The one exception is the repeat badge: it was
+measured incrementing on idle/done lanes with nothing else changing (67 panes, 90 s,
+2026-12-04), so it is normalised; a changed message still changes the hash. The liveness daemon publishes the same value per
+lane in `liveness.json` as `paneContentHash` with `paneContentHashState`
+(`present`/`unknown`/`held`), because two `unknown` ticks are *not* evidence that nothing
+changed. H-7 is read only on a run whose topology came from a live capture: a
+snapshot-file run says so rather than hashing a fixture, and a projection that does not
+name `H-7` does not read any pane.
+
 **V12 is the composer and partial-chain correction (FT-70).** Two additions and one repaired state:
 
 * **`P-12` — composer pending.** Presence, length and an 8-character digest of the composer's draft,
@@ -353,14 +375,14 @@ in `behold.lanes.by_field_state`.
 
 ## Identity count (re-derived, not hand-kept)
 
-There are **60 lane/global field ids**: **59 per-lane** ids plus `M-4`, which is
+There are **61 lane/global field ids**: **60 per-lane** ids plus `M-4`, which is
 global-only and never a lane field. The document also carries **4 workspace-only** ids
-(`W-1`..`W-4`) in the top-level `workspaces` block, for **64 unique ids** in total. Those
+(`W-1`..`W-4`) in the top-level `workspaces` block, for **65 unique ids** in total. Those
 four are deliberately outside the lane id lists, because a workspace with no agent pane has
 no lane to carry them. The two code-side lists agree exactly and are the source of truth:
 
-* `behold/lane.py::_ALL_FIELD_KEYS` — the 59 ids a lane must carry;
-* `behold/render.py::FIELD_IDS` — the same 59 ids, in render order (returned by
+* `behold/lane.py::_ALL_FIELD_KEYS` — the 60 ids a lane must carry;
+* `behold/render.py::FIELD_IDS` — the same 60 ids, in render order (returned by
   `field_order()`; it is the projection allowlist, and `W-*` is not projectable);
 * `behold/cli.py` `Runner.document()` — emits `global["M-4"]` **once**, outside the lane
   list.
@@ -420,6 +442,7 @@ Privacy: 0 public metadata · 1 operator-sensitive (counts/paths only) · 2 neve
 | H-4 | pane name + winning layer | `H-4` (`note` = `winning layer: <layer>`) | 0 | A / absent | `tabs[].label` → `agents[].name` → `display_agent` → `panes[].label` → `terminal_title_stripped` | live check of the precedence chain |
 | H-5 | status + seq + failure states | `H-5` | 0 | A | `panes[].agent_status` else `agents[].agent_status`; `state_change_seq`, `completion_seq`, `interactive_ready`, `restore_error`; `done` kept verbatim | — |
 | H-6 | cwd vs foreground_cwd | `H-6` | 0 | A / divergent | `snapshot agents[].cwd`, `foreground_cwd` | — |
+| H-7 | visible pane content hash | `H-7` | 0 | D / unknown / absent / held | `sha256` over the normalised tail of `herdr agent read <pane> --source visible --format text`: CRLF → LF, ANSI escapes removed, trailing spaces/tabs stripped per line, trailing blank lines dropped, UTF-8; the input carries no pane id, tick, timestamp or duration. Read only on a run whose topology came from a live capture; a projection that does not name `H-7` reads no pane. Volatile tail content (clock, spinner, counters) is **preserved** — it is a real visible change — so a working lane's value moves and an idle/done lane's does not; the one exception is the pi repeat badge (`✕ … ×208` → `×N` on notification lines), measured incrementing on idle/done lanes with nothing else changing. An unreadable pane is `unknown` with a typed reason and **no value**: the `unreadable` marker is not in the `sha256:` grammar, and it is never the hash of the empty string. A consumer may compare two values only when both states are `present` | live tick pairs (2026-12-04) |
 
 All six come from the one snapshot read the whole roster is built on. A denied lane
 carries none of them: a held lane emits **no** snapshot label, status or cwd.
@@ -575,13 +598,13 @@ reviewed decision — not a flag flip.
 ## Coverage audit
 
 The partition below is exact and re-derivable from the code, not hand-kept. "Lane ids" are
-the ids a lane's `fields` map must contain (`behold/lane.py::_ALL_FIELD_KEYS`, 57 ids);
+the ids a lane's `fields` map must contain (`behold/lane.py::_ALL_FIELD_KEYS`, 60 ids);
 `M-4` is the single global id and is **not** a lane id, so the two id counts are stated
 separately and never mixed.
 
 | Family | Lane ids | Always `unknown` | Always `withheld` (class 2) | Runtime-only / deferred | Carries a value under normal conditions |
 |---|---|---|---|---|---|
-| H herdr | 6 | — | — | — | `H-1` `H-2` `H-3` `H-4` `H-5` `H-6` (6) |
+| H herdr | 7 | — | — | — | `H-1` `H-2` `H-3` `H-4` `H-5` `H-6` `H-7` (7) |
 | P pi session / model | 11 | — | — | — | `P-1` `P-2` `P-3` `P-4` `P-5` `P-6` `P-7` `P-8` `P-9` `P-10` `P-11` (11) |
 | T tokens / context / perf | 8 | `T-8` | — | `T-8` | `T-1` `T-2` `T-3` `T-4` `T-5` `T-6` `T-7` (7) |
 | R repository | 7 | `R-1` `R-2` `R-3` `R-4` `R-6` | — | — | `R-5` `R-7` (2) |
@@ -594,12 +617,12 @@ separately and never mixed.
 | S skills / prompts | 4 | — | `S-2` `S-4` | — | `S-1` `S-3` (2) |
 | J monitors / jobs | 3 | `J-3` | — | `J-1` `J-2` `J-3` | `J-1` `J-2` (2, last-observed only) |
 | B beads | 2 | — | `B-2` | — | `B-1` (1) |
-| **Total (lane ids)** | **59** | **8** | **5** | **6 items** | **46** |
+| **Total (lane ids)** | **60** | **8** | **5** | **6 items** | **47** |
 
-* **59 lane ids + 1 global-only id (`M-4`) + 4 workspace-only ids (`W-1`..`W-4`) = 64
+* **60 lane ids + 1 global-only id (`M-4`) + 4 workspace-only ids (`W-1`..`W-4`) = 65
   unique ids in the document.** `M-4` appears in the `global` block, never in a lane's
   `fields`; `W-*` appears in the top-level `workspaces` block, never in a lane's `fields`.
-* **46 + 8 + 5 = 59.** The three columns partition the lane ids with nothing left over.
+* **47 + 8 + 5 = 60.** The three columns partition the lane ids with nothing left over.
 * The **6 runtime-only items** are exactly `behold.runtime_only_pending`: `T-8`, `J-1`,
   `J-2`, `J-3`, `E-1` (exact list) and `M-7`.
 * No operator field is absent from the output. Every one is either emitted with

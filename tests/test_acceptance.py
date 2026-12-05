@@ -22,7 +22,7 @@ class TestFleetRenders(unittest.TestCase):
 
     def test_every_lane_has_every_field_id(self):
         expected = {
-            "H-1", "H-2", "H-3", "H-4", "H-5", "H-6",
+            "H-1", "H-2", "H-3", "H-4", "H-5", "H-6", "H-7",
             "P-1", "P-2", "P-3", "P-4", "P-5", "P-6", "P-7", "P-8", "P-9", "P-10", "P-11",
             "P-12",
             "T-1", "T-2", "T-3", "T-4", "T-5", "T-6", "T-7", "T-8",

@@ -27,6 +27,7 @@ sys.path.insert(0, ROOT)
 from behold import admission as admission_mod  # noqa: E402
 from behold import cache as cache_mod  # noqa: E402
 from behold import cli, guard  # noqa: E402
+from behold import render  # noqa: E402
 
 HELD_WORKSPACE = "w2"
 RESERVED_TAB = "wE:t19"
@@ -198,6 +199,63 @@ class TestTheCachedTopology(unittest.TestCase):
         # the admitted lane is not held: the filter did not simply refuse everything
         admitted = lanes[ADMITTED_PANE]["fields"]
         self.assertTrue(any(field["state"] != "held" for field in admitted.values()))
+
+    def test_the_privacy_block_states_where_the_holds_stop(self) -> None:
+        """swarm-7oe -> swarm-emdo: the hold now spans both layers, and says so.
+
+        Measured 2026-12-04 (swarm-7oe): the roster withheld a held lane completely (60 of
+        60 fields `held`), while `herdr agent read <that pane id>` returned the pane's
+        terminal text, because the hold was this component's policy and herdr had no such
+        concept to consult. swarm-emdo inverted the source of truth: herdr owns a content
+        policy, refuses content at its own doors, and publishes the lists in
+        `herdr api snapshot`; a run derives its held set from that publication.
+
+        So the document must now say three things, and the difference between them is the
+        whole point: the transport refuses too (not "record layer only"), the remaining
+        hole is named honestly (the client's own subscription stream, and any process
+        running as the same uid), and which source the held set came from is published
+        rather than assumed.
+
+        This is the containment property's own assertion. It is not a performance check:
+        a refactor that deleted the statement would leave every held-field assertion in
+        this file green while the document again implied a boundary it does not have.
+        """
+        doc = self.run_roster(synthetic_topology())
+        scope = doc["behold"]["privacy"]["scope"]
+
+        # the machine-readable token a consumer can branch on: both layers, not one
+        self.assertEqual(scope["layer"], "transport+record")
+
+        # what it does hold: herdr's own doors, named, and this process's reads
+        for command in ("agent.read", "pane.read", "pane.selection_read",
+                        "pane.copy_search", "pane.edit_scrollback"):
+            self.assertIn(command, scope["enforced_in"])
+        self.assertIn("record layer", scope["enforced_in"])
+        self.assertIn("no session, state or process path is opened", scope["enforced_in"])
+
+        # what it does not hold any more, so nobody reads the block as a sandbox
+        self.assertIn("subscription stream", scope["not_enforced_in"])
+        self.assertIn("same uid", scope["not_enforced_in"])
+
+        # and the honest limit of the withholding: values, not existence
+        self.assertIn("herdr api snapshot", scope["withholds"])
+        self.assertIn("not existence", scope["withholds"])
+
+        # where the list comes from: the transport's published policy, with the legacy
+        # constant named only as the case where a herdr publishes none
+        self.assertIn("content_policy", scope["source"])
+        self.assertIn("legacy constant", scope["source"])
+
+        # the fixture publishes no content policy, so this run used the legacy floor and
+        # says so -- that is the distinguishable case, not an assumed agreement
+        source = doc["behold"]["privacy"]["policy_source"]
+        self.assertEqual(source["used"], "legacy-constant")
+        self.assertIsNone(source["herdr"])
+
+        # the markdown rendition says it too, in one line, for a human reader
+        rendered = render.to_markdown(doc)
+        self.assertIn("privacy scope: transport+record layers", rendered)
+        self.assertIn("policy from legacy-constant", rendered)
 
     def test_an_unidentifiable_record_is_not_persisted(self) -> None:
         # A record that cannot say what it is cannot be checked against the holds.
