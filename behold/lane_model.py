@@ -30,6 +30,16 @@ The mapping, in the order it decides (each step is a measured fact, never a gues
    alive and its configuration is not measurable. The evidence reports ``cannot-measure``
    **with the path** — never a provider guess, and never "not qwen4". The process answers
    liveness; only the directory answers configuration.
+5. **Profile and mode** come from the selected pi child's own process environment
+   (``PI_PROFILE`` / ``PI_MODE``, both already allowlisted in :mod:`behold.procfs`) —
+   never the wrapper, which is not selected, and never inferred from a lane name, a
+   model or a settings file. ``profileModeMismatch`` is narrow by design: it is
+   ``mismatch`` only for ``PI_MODE=worker`` with ``PI_PROFILE=leader``, or
+   ``PI_MODE=leader`` with ``PI_PROFILE=worker`` or ``worker-*``; every other measured
+   pair is ``matched`` (custom profile names and ``overlord`` included), and an
+   absent or unreadable env value on either side is ``cannot-measure``. A lane whose
+   instance dir was deleted still answers profile/mode from its process env: the
+   process is measurable even when its settings file is not.
 
 Everything here is evidence. Nothing reaches :func:`behold.liveness.classify`: the
 classification stays pure and unchanged, and a lane whose model read fails is still a
@@ -69,6 +79,13 @@ REJECTED_THINKING_KEYS = ("thinkingLevel", "thinking")
 
 MEASURED = "measured"
 CANNOT_MEASURE = "cannot-measure"
+MATCHED = "matched"
+MISMATCH = "mismatch"
+
+#: The env keys carrying the lane's profile and mode (swarm-k5vn). Both already sit in
+#: :data:`behold.procfs.ENV_ALLOWLIST`; they are read only from the SELECTED pi child.
+PROFILE_ENV = "PI_PROFILE"
+MODE_ENV = "PI_MODE"
 
 #: A string ``defaultModel`` and the key whose value a ``{"pi": ...}`` object carries.
 MODEL_OBJECT_KEY = "pi"
@@ -155,6 +172,77 @@ def _text_value(raw: Any, key: str) -> dict[str, Any]:
                 "reason": f"{key} is absent from the settings file"}
     return {"state": CANNOT_MEASURE, "value": None,
             "reason": f"{key} has an unexpected shape ({type(raw).__name__})"}
+
+
+def _env_field(env: Mapping[str, str], key: str, pid: int) -> dict[str, Any]:
+    """One env-derived field from the SELECTED pi child's environment.
+
+    Absent and empty are both ``cannot-measure`` with the source named (the selected
+    pi child, by pid): a missing ``PI_PROFILE`` is a fact about the measurement, never
+    a licence to infer a profile from the lane's name or model.
+    """
+    raw = env.get(key)
+    if isinstance(raw, str) and raw.strip():
+        return {"state": MEASURED, "value": raw.strip(), "reason": None}
+    if raw is None:
+        return {"state": CANNOT_MEASURE, "value": None,
+                "reason": f"{key} absent from selected pi child process env (pid {pid})"}
+    return {"state": CANNOT_MEASURE, "value": None,
+            "reason": f"{key} empty in selected pi child process env (pid {pid})"}
+
+
+def _profile_mode_mismatch(profile: Mapping[str, Any], mode: Mapping[str, Any],
+                           pid: int) -> dict[str, Any]:
+    """The narrow mismatch rule (swarm-k5vn), stated in one place.
+
+    ``mismatch`` is exactly: mode ``worker`` with profile ``leader``, or mode
+    ``leader`` with profile ``worker`` or ``worker-*``. Every other measured pair is
+    ``matched`` — custom profile names and ``overlord`` are not guessed at. If either
+    side could not be measured the answer is ``cannot-measure`` with that side's
+    reason carried through, never an inference.
+    """
+    source = f"selected pi child process env (pid {pid})"
+    unmeasured = [(key, field) for key, field in
+                  ((PROFILE_ENV, profile), (MODE_ENV, mode))
+                  if field.get("state") != MEASURED]
+    if unmeasured:
+        detail = "; ".join(str(field.get("reason") or f"{key} cannot be measured")
+                            for key, field in unmeasured)
+        return {"state": CANNOT_MEASURE,
+                "reason": f"profile/mode mismatch cannot be measured: {detail} "
+                          f"(source would be {source})"}
+    mode_value = str(mode["value"])
+    profile_value = str(profile["value"])
+    lowered_mode = mode_value.lower()
+    lowered_profile = profile_value.lower()
+    mismatch = ((lowered_mode == "worker" and lowered_profile == "leader")
+                or (lowered_mode == "leader"
+                    and (lowered_profile == "worker"
+                         or lowered_profile.startswith("worker-"))))
+    if mismatch:
+        return {"state": MISMATCH,
+                "reason": (f"profile/mode mismatch: PI_MODE={mode_value!r} with "
+                           f"PI_PROFILE={profile_value!r} from {source}")}
+    return {"state": MATCHED,
+            "reason": (f"PI_MODE={mode_value!r} and PI_PROFILE={profile_value!r} from "
+                       f"{source} do not match the worker/leader mismatch rule")}
+
+
+def _env_fields(chosen: Candidate) -> dict[str, Any]:
+    """profile / mode / profileModeMismatch from the selected pi child only."""
+    profile = _env_field(chosen.env, PROFILE_ENV, chosen.pid)
+    mode = _env_field(chosen.env, MODE_ENV, chosen.pid)
+    return {"profile": profile, "mode": mode,
+            "profileModeMismatch": _profile_mode_mismatch(profile, mode, chosen.pid)}
+
+
+def _cannot_measure_env_fields(reason: str) -> dict[str, Any]:
+    """The env-derived fields when no pi child was selected to read them from."""
+    return {
+        "profile": {"state": CANNOT_MEASURE, "value": None, "reason": reason},
+        "mode": {"state": CANNOT_MEASURE, "value": None, "reason": reason},
+        "profileModeMismatch": {"state": CANNOT_MEASURE, "reason": reason},
+    }
 
 
 def settings_fields(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -247,7 +335,9 @@ def lane_model(pids: Sequence[int], *, candidates: Sequence[Candidate],
     """Build the ``laneModel`` evidence block for one lane.
 
     Pure over its inputs: the ``/proc`` reads are already in ``candidates`` and the
-    settings read is behind ``settings_provider``. Returns a block whose ``state`` is
+    settings read is behind ``settings_provider``. Profile, mode and
+    profileModeMismatch come from the selected pi child's env (see
+    :func:`_profile_mode_mismatch` for the narrow rule). Returns a block whose ``state`` is
     either ``measured`` or ``cannot-measure``, with a ``reason`` on every unmeasured
     field, so no consumer can read a bare ``null`` as an answer.
     """
@@ -261,12 +351,17 @@ def lane_model(pids: Sequence[int], *, candidates: Sequence[Candidate],
         "thinking": {"state": CANNOT_MEASURE, "value": None, "reason": None,
                      "overrides": None, "overrideUsed": False,
                      "overridesState": CANNOT_MEASURE, "overridesReason": None},
+        "profile": {"state": CANNOT_MEASURE, "value": None, "reason": None},
+        "mode": {"state": CANNOT_MEASURE, "value": None, "reason": None},
+        "profileModeMismatch": {"state": CANNOT_MEASURE, "reason": None},
         "reason": None,
     }
 
     if not pids:
         # Nothing was read, so nothing is invented: no provider, no guess, no zero.
         block.update(_empty_fields("no live foreground process for this lane"))
+        block.update(_cannot_measure_env_fields(
+            "no live foreground process for this lane"))
         block["reason"] = "no live foreground process for this lane"
         return block
 
@@ -276,10 +371,17 @@ def lane_model(pids: Sequence[int], *, candidates: Sequence[Candidate],
         block.update(_empty_fields(
             f"none of {len(pids)} candidate pid(s) carries {AGENT_DIR_ENV}: "
             "no pi child among them"))
+        block.update(_cannot_measure_env_fields(
+            f"no pi child selected: {AGENT_DIR_ENV} absent from all {len(pids)} "
+            "candidate pid(s); profile/mode are read from the selected pi child "
+            "only, never from the wrapper"))
         block["reason"] = (f"{AGENT_DIR_ENV} absent from all {len(pids)} candidate pid(s)")
         return block
 
     block["pid"] = chosen.pid
+    # profile/mode come from the selected child's env, measured before any settings
+    # read: a deleted instance dir makes settings unmeasurable, not the env.
+    block.update(_env_fields(chosen))
     block["agentDir"] = chosen.agent_dir
     block["settingsPath"] = os.path.join(chosen.agent_dir, SETTINGS_FILENAME)
 

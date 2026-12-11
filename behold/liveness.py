@@ -552,10 +552,12 @@ class LivenessDaemon:
         )
 
     def _lane_model(self, roots: Sequence[int]) -> dict[str, Any]:
-        """The lane's recorded provider / model / thinking for this tick (swarm-pcx1).
+        """The lane's recorded provider / model / thinking / profile / mode (swarm-pcx1, swarm-k5vn).
 
         Evidence only: it never reaches :func:`classify`. The facts come from the pi child
-        owning ``PI_CODING_AGENT_DIR`` and from that instance's ``settings.json``, which is
+        owning ``PI_CODING_AGENT_DIR`` and from that instance's ``settings.json``; profile
+        and mode come from that same child's process env, and ``profileModeMismatch``
+        applies the narrow worker/leader rule over them (see :mod:`behold.lane_model`). The settings file is
         why a lane can be alive and still have no measurable model — a deleted instance
         dir answers ``cannot-measure`` with the path rather than a provider guess.
         """
@@ -735,9 +737,10 @@ class LivenessDaemon:
         if pid is not None:
             evidence["pid"] = pid
 
-        # Per-lane provider / model / thinking (swarm-pcx1). Read from the lane's own pi
-        # instance, over the pids herdr reported for THIS tick, and published with an
-        # explicit measured / cannot-measure state. It is never an input to classify.
+        # Per-lane provider / model / thinking / profile / mode (swarm-pcx1, swarm-k5vn).
+        # Read from the lane's own pi instance and its selected child's env, over the
+        # pids herdr reported for THIS tick, and published with an explicit measured /
+        # cannot-measure state. It is never an input to classify.
         try:
             evidence["laneModel"] = self._lane_model(roots)
         except (LivenessError, guard.NotAllowed, OSError) as exc:
@@ -755,6 +758,12 @@ class LivenessDaemon:
                              "overrides": None, "overrideUsed": False,
                              "overridesState": "cannot-measure",
                              "overridesReason": f"lane model read failed: {exc}"},
+                "profile": {"state": "cannot-measure", "value": None,
+                            "reason": f"lane model read failed: {exc}"},
+                "mode": {"state": "cannot-measure", "value": None,
+                         "reason": f"lane model read failed: {exc}"},
+                "profileModeMismatch": {"state": "cannot-measure",
+                                        "reason": f"lane model read failed: {exc}"},
                 "reason": f"lane model read failed: {exc}",
             }
             missing.append(f"laneModel: {exc}")

@@ -13,7 +13,10 @@ facts that survey produced rather than re-deriving them:
 5. a pi-profile wrapper does not carry ``PI_CODING_AGENT_DIR``, so the pi child is chosen;
 6. two candidates that both carry it resolve by greatest ``/proc`` starttime;
 7. a malformed settings file is ``cannot-measure``, not a crash;
-8. no live process invents nothing.
+8. no live process invents nothing;
+9. profile/mode/profileModeMismatch from the SELECTED pi child's env (swarm-k5vn):
+   worker+leader is the qwen4-clearing mismatch, custom profiles are never guessed
+   at, and an absent PI_PROFILE is cannot-measure rather than inferred.
 
 Two arms run end-to-end through :class:`behold.liveness.LivenessDaemon`, because the
 evidence field is a *published* fact: a pure mapping that the daemon never publishes would
@@ -112,8 +115,13 @@ class AgentDirFixture(unittest.TestCase):
         return path
 
     def candidate(self, pid: int, agent_dir: str | None = None, *,
-                  starttime: int = 1000) -> lane_model.Candidate:
-        env = {"PI_MODE": "worker", "PI_ROOMS_NAME": f"lane-{pid}"}
+                  starttime: int = 1000, mode: str | None = "worker",
+                  profile: str | None = None) -> lane_model.Candidate:
+        env = {"PI_ROOMS_NAME": f"lane-{pid}"}
+        if mode is not None:
+            env["PI_MODE"] = mode
+        if profile is not None:
+            env["PI_PROFILE"] = profile
         if agent_dir is not None:
             env["PI_CODING_AGENT_DIR"] = agent_dir
         return lane_model.Candidate(pid=pid, env=env, starttime=starttime)
@@ -414,6 +422,43 @@ class DaemonPublicationTests(AgentDirFixture):
                          "/data/models/Qwen4-35B-A3B-IQ3_XXS.gguf")
         self.assertEqual(model["thinking"]["value"], "max")
 
+    def test_the_daemon_publishes_profile_and_mismatch_in_evidence(self) -> None:
+        agent_dir = self.agent_dir(self.LANES["qwen4"])
+        _write_proc(self.proc_root, 100, starttime=9000,
+                    env={"PI_MODE": "leader", "PI_PROFILE": "worker",
+                         "PI_ROOMS_NAME": "lane-100"})
+        _write_proc(self.proc_root, 200, starttime=8000,
+                    env={"PI_MODE": "worker", "PI_PROFILE": "leader",
+                         "PI_ROOMS_NAME": "lane-200",
+                         "PI_CODING_AGENT_DIR": agent_dir})
+        daemon = self._daemon(self.root,
+                              process_info_provider=lambda pane: liveness.PaneProcess(
+                                  pane_id=pane, pids=(100, 200), group_id=100))
+        model = daemon.tick()["lanes"]["wT:p1"]["evidence"]["laneModel"]
+        self.assertEqual(model["pid"], 200, "the pi child must win over a newer wrapper")
+        self.assertEqual(model["profile"],
+                         {"state": "measured", "value": "leader", "reason": None})
+        self.assertEqual(model["mode"]["value"], "worker")
+        self.assertEqual(model["profileModeMismatch"]["state"], "mismatch")
+        self.assertIn("worker", model["profileModeMismatch"]["reason"])
+        self.assertIn("leader", model["profileModeMismatch"]["reason"])
+
+    def test_a_lane_model_failure_still_publishes_the_env_field_shape(self) -> None:
+        def boom(pids):
+            raise OSError("boom")
+        daemon = self._daemon(self.root,
+                              process_info_provider=lambda pane: liveness.PaneProcess(
+                                  pane_id=pane, pids=(200,), group_id=200),
+                              lane_model_provider=boom)
+        model = daemon.tick()["lanes"]["wT:p1"]["evidence"]["laneModel"]
+        for name in ("profile", "mode"):
+            self.assertEqual(model[name]["state"], "cannot-measure")
+            self.assertIsNone(model[name]["value"])
+            self.assertIn("boom", model[name]["reason"])
+        self.assertEqual(model["profileModeMismatch"]["state"], "cannot-measure")
+        self.assertIn("boom", model["profileModeMismatch"]["reason"])
+        json.dumps(model)  # the fallback shape stays JSON-serialisable end to end
+
     def test_a_deleted_instance_dir_is_published_as_cannot_measure(self) -> None:
         live = self.agent_dir(self.LANES["qwen4"], name="launch-DEAD")
         import shutil
@@ -428,6 +473,101 @@ class DaemonPublicationTests(AgentDirFixture):
         self.assertEqual(model["state"], "cannot-measure")
         self.assertIn(live, model["reason"])
         self.assertIsNone(model["provider"]["value"])
+
+
+class ProfileModeTests(AgentDirFixture):
+    """PI_PROFILE / PI_MODE from the selected pi child's env, and the narrow rule."""
+
+    def profile_block(self, mode, profile, pid: int = 100) -> dict:
+        require_module()
+        agent_dir = self.agent_dir(self.LANES["qwen4"])
+        cand = self.candidate(pid, agent_dir, mode=mode, profile=profile)
+        return self.block((pid,), [cand], self.LANES["qwen4"])
+
+    def test_worker_mode_with_leader_profile_is_the_qwen4_mismatch(self) -> None:
+        block = self.profile_block("worker", "leader")
+        self.assertEqual(block["profile"],
+                         {"state": "measured", "value": "leader", "reason": None})
+        self.assertEqual(block["mode"],
+                         {"state": "measured", "value": "worker", "reason": None})
+        mismatch = block["profileModeMismatch"]
+        self.assertEqual(mismatch["state"], "mismatch")
+        self.assertIn("worker", mismatch["reason"])
+        self.assertIn("leader", mismatch["reason"])
+        self.assertIn("selected pi child", mismatch["reason"])
+
+    def test_matched_pairs_are_matched(self) -> None:
+        require_module()
+        for mode, profile in (("worker", "worker"), ("worker", "worker-sysops"),
+                              ("leader", "leader"), ("leader", "overlord"),
+                              ("worker", "custom-profile")):
+            with self.subTest(mode=mode, profile=profile):
+                block = self.profile_block(mode, profile)
+                self.assertEqual(block["profileModeMismatch"]["state"], "matched")
+                self.assertIn("selected pi child", block["profileModeMismatch"]["reason"])
+
+    def test_leader_mode_with_worker_profiles_is_a_mismatch(self) -> None:
+        require_module()
+        for profile in ("worker", "worker-qwen4-vast"):
+            with self.subTest(profile=profile):
+                block = self.profile_block("leader", profile)
+                self.assertEqual(block["profileModeMismatch"]["state"], "mismatch")
+                self.assertIn("leader", block["profileModeMismatch"]["reason"])
+                self.assertIn(profile, block["profileModeMismatch"]["reason"])
+
+    def test_absent_profile_is_cannot_measure_never_inferred(self) -> None:
+        block = self.profile_block("worker", None)
+        self.assertEqual(block["profile"]["state"], "cannot-measure")
+        self.assertIsNone(block["profile"]["value"])
+        self.assertIn("PI_PROFILE", block["profile"]["reason"])
+        self.assertIn("selected pi child", block["profile"]["reason"])
+        self.assertEqual(block["mode"]["value"], "worker")
+        mismatch = block["profileModeMismatch"]
+        self.assertEqual(mismatch["state"], "cannot-measure")
+        self.assertIn("PI_PROFILE", mismatch["reason"])
+
+    def test_absent_mode_is_cannot_measure(self) -> None:
+        block = self.profile_block(None, "leader")
+        self.assertEqual(block["mode"]["state"], "cannot-measure")
+        self.assertIsNone(block["mode"]["value"])
+        self.assertIn("PI_MODE", block["mode"]["reason"])
+        self.assertEqual(block["profileModeMismatch"]["state"], "cannot-measure")
+
+    def test_profile_comes_from_the_selected_child_not_the_wrapper(self) -> None:
+        require_module()
+        agent_dir = self.agent_dir(self.LANES["qwen4"])
+        # The wrapper is NEWER and carries a mismatch-shaped env but no agent dir.
+        wrapper = self.candidate(100, None, starttime=9000,
+                                 mode="leader", profile="worker")
+        child = self.candidate(200, agent_dir, starttime=8000,
+                               mode="worker", profile="worker")
+        block = self.block((100, 200), [wrapper, child], self.LANES["qwen4"])
+        self.assertEqual(block["pid"], 200)
+        self.assertEqual(block["profile"]["value"], "worker")
+        self.assertEqual(block["mode"]["value"], "worker")
+        self.assertEqual(block["profileModeMismatch"]["state"], "matched")
+
+    def test_no_process_carries_the_env_fields_as_cannot_measure(self) -> None:
+        require_module()
+        block = lane_model.lane_model((), candidates=[], settings_provider=None)
+        for name in ("profile", "mode"):
+            self.assertEqual(block[name]["state"], "cannot-measure")
+            self.assertIsNone(block[name]["value"])
+            self.assertIsNotNone(block[name]["reason"])
+        self.assertEqual(block["profileModeMismatch"]["state"], "cannot-measure")
+        self.assertIsNotNone(block["profileModeMismatch"]["reason"])
+
+    def test_a_deleted_instance_dir_still_reports_profile_from_the_env(self) -> None:
+        require_module()
+        import shutil
+        live = self.agent_dir(self.LANES["qwen4"], name="launch-GONE")
+        shutil.rmtree(live)
+        cand = self.candidate(100, live, mode="worker", profile="leader")
+        block = lane_model.lane_model((100,), candidates=[cand], settings_provider=None)
+        # Settings are unmeasurable with the dir; the process env is not.
+        self.assertEqual(block["provider"]["state"], "cannot-measure")
+        self.assertEqual(block["profile"]["value"], "leader")
+        self.assertEqual(block["profileModeMismatch"]["state"], "mismatch")
 
 
 class SnapshotDocumentTests(AgentDirFixture):
