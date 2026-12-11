@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field as dc_field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import guard, pane_content, session, util
+from . import guard, lane_model, pane_content, session, util
 from .sources import Paths, herdr, herdr_capture, repo
 
 SCHEMA_VERSION = 1
@@ -501,6 +501,7 @@ class LivenessDaemon:
         snapshot_loader: Callable[[], herdr.Snapshot] | None = None,
         process_info_provider: Callable[[str], PaneProcess] | None = None,
         pane_content_provider: Callable[[str], pane_content.PaneContent] | None = None,
+        lane_model_provider: Callable[[Sequence[int]], Mapping[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
         herdr_executable: str | None = None,
     ) -> None:
@@ -512,6 +513,7 @@ class LivenessDaemon:
         self._snapshot_loader = snapshot_loader
         self._process_info_provider = process_info_provider
         self._pane_content_provider = pane_content_provider
+        self._lane_model_provider = lane_model_provider
         # A tick whose topology came from a file has no live pane behind it: a hash taken
         # there would describe a fixture, not the lane, so the evidence says so instead.
         self._pane_content_live = (
@@ -548,6 +550,22 @@ class LivenessDaemon:
             executable=self.herdr_executable,
             timeout_s=self.config.process_info_timeout_s,
         )
+
+    def _lane_model(self, roots: Sequence[int]) -> dict[str, Any]:
+        """The lane's recorded provider / model / thinking for this tick (swarm-pcx1).
+
+        Evidence only: it never reaches :func:`classify`. The facts come from the pi child
+        owning ``PI_CODING_AGENT_DIR`` and from that instance's ``settings.json``, which is
+        why a lane can be alive and still have no measurable model — a deleted instance
+        dir answers ``cannot-measure`` with the path rather than a provider guess.
+        """
+        pids = tuple(roots)
+        if self._lane_model_provider is not None:
+            return self._lane_model_provider(pids)
+        return lane_model.read_lane_model(pids, proc_root=self._proc_root())
+
+    def _proc_root(self) -> str:
+        return self.paths.proc_root or "/proc"
 
     def _pane_content(self, pane_id: str) -> pane_content.PaneContent:
         """The pane's visible-content hash for this tick (swarm-5iz6).
@@ -716,6 +734,30 @@ class LivenessDaemon:
         pid = process.pid if process else None
         if pid is not None:
             evidence["pid"] = pid
+
+        # Per-lane provider / model / thinking (swarm-pcx1). Read from the lane's own pi
+        # instance, over the pids herdr reported for THIS tick, and published with an
+        # explicit measured / cannot-measure state. It is never an input to classify.
+        try:
+            evidence["laneModel"] = self._lane_model(roots)
+        except (LivenessError, guard.NotAllowed, OSError) as exc:
+            evidence["laneModel"] = {
+                "state": "cannot-measure",
+                "pid": pid,
+                "agentDir": None,
+                "settingsPath": None,
+                "provider": {"state": "cannot-measure", "value": None,
+                             "reason": f"lane model read failed: {exc}"},
+                "model": {"state": "cannot-measure", "value": None,
+                          "reason": f"lane model read failed: {exc}"},
+                "thinking": {"state": "cannot-measure", "value": None,
+                             "reason": f"lane model read failed: {exc}",
+                             "overrides": None, "overrideUsed": False,
+                             "overridesState": "cannot-measure",
+                             "overridesReason": f"lane model read failed: {exc}"},
+                "reason": f"lane model read failed: {exc}",
+            }
+            missing.append(f"laneModel: {exc}")
 
         alive: bool | None
         if process is not None and not roots:

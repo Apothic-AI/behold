@@ -264,3 +264,12 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** checkers go back to reading every pane's text on every run. Any consumer
   that has started diffing `H-7`/`paneContentHash` would see the field disappear rather
   than a wrong value, which is the failure mode this field's state vocabulary is for.
+
+## 2026-12-11 — Per-lane provider/model/thinking in liveness evidence (swarm-pcx1)
+
+- **Date:** 2026-12-11
+- **Problem:** liveness.json carried no provider/model/thinking per lane, so which route a lane is on needed hand /proc reads and the instruments disagreed (footer vs session vs instance); a deleted instance dir was indistinguishable from unmeasured.
+- **Change:** new behold/lane_model.py resolves, per pane tick, the pi child owning PI_CODING_AGENT_DIR (newest /proc starttime) among herdr-reported pids and reads its settings.json: defaultProvider, defaultModel (string and object shapes), defaultThinkingLevel, modelThinkingLevels. liveness.py publishes evidence laneModel with measured/cannot-measure per field; classify is untouched. Tests: tests/test_lane_model.py, 19 arms.
+- **Why this approach:** selection by env ownership, not first pid (the pi-profile wrapper carries none, which once read as 0 of 8 on qwen4); only the pi key resolves an object defaultModel — another key is an unexplained schema and answers cannot-measure rather than a guess; a deleted instance dir answers cannot-measure WITH the path. Rejected: session model_change (describes the turn and resurrects dead routes) and footer parsing (describes the process, once said 524288 on a 65536 server).
+- **Tested:** 19/19 new arms green; RED against the pre-change tree reproduced by leader (base copy + new test file); full suite tests/run-tests.sh PASSED rc=0 (594 tests); manifest 72/72. Live probe pre-install: 16 lanes with agent-dir owners -> 13 measured, 3 cannot-measure with paths (qwen4-vast-leader launch-SVQ3g4, r-830g-mcp-draft-publish launch-lDCW0O, summaries-twice launch-n5mkBu).
+- **If reverted:** liveness loses laneModel again; route questions go back to hand /proc+settings reads and deleted-dir lanes read as absent instead of named-unmeasurable.
