@@ -43,6 +43,11 @@ try:
 except ImportError:  # pragma: no cover - the pre-change tree has no such module
     lane_model = None
 
+try:
+    from behold import rss  # noqa: E402
+except ImportError:  # pragma: no cover - the pre-change tree has no such module
+    rss = None
+
 
 def require_module() -> None:
     """The mapping arms need the module; say so rather than failing on ``None``.
@@ -56,8 +61,16 @@ def require_module() -> None:
             "behold.lane_model is absent from this tree: the mapping does not exist")
 
 
+def require_rss() -> None:
+    """The RSS arms need the reader module; say so rather than failing on ``None``."""
+    if rss is None:
+        raise AssertionError(
+            "behold.rss is absent from this tree: the RSS mapping does not exist")
+
+
 def _write_proc(root: str, pid: int, *, starttime: int, cpu_ticks: int = 0,
-                env: dict[str, str] | None = None) -> None:
+                env: dict[str, str] | None = None,
+                statusline: str | None = None) -> None:
     """One fixture process: a ``stat`` with a real field-22 and an allowlisted ``environ``."""
     directory = os.path.join(root, str(pid))
     os.makedirs(directory, exist_ok=True)
@@ -74,6 +87,9 @@ def _write_proc(root: str, pid: int, *, starttime: int, cpu_ticks: int = 0,
                     for key, value in sorted((env or {}).items()))
     with open(os.path.join(directory, "environ"), "wb") as handle:
         handle.write(blob)
+    if statusline is not None:
+        with open(os.path.join(directory, "status"), "w", encoding="utf-8") as handle:
+            handle.write(statusline)
 
 
 class AgentDirFixture(unittest.TestCase):
@@ -595,6 +611,135 @@ class SnapshotDocumentTests(AgentDirFixture):
         text = json.dumps(document, sort_keys=True)
         self.assertIn("laneModel", text)
         self.assertIn("subrouter-deepseek-flash", text)
+
+
+class RssMappingTests(AgentDirFixture):
+    """Per-lane RSS from the selected pi child's own /proc status (swarm-u9vdg).
+
+    The brief's hard rule: measured from the lane's own pi process, never inferred
+    from agent_status, cwd, tab label or session file size. So the wrapper — newer,
+    and the one herdr names as the group leader — must lose to the pi child owning
+    PI_CODING_AGENT_DIR, exactly as lane_model selects it. An unmeasurable lane
+    renders cannot-measure with value None, never 0.
+    """
+
+    def _candidate(self, pid, agent_dir=None, *, starttime=1000):
+        require_rss()
+        env = {"PI_ROOMS_NAME": f"lane-{pid}"}
+        if agent_dir is not None:
+            env["PI_CODING_AGENT_DIR"] = agent_dir
+        return lane_model.Candidate(pid=pid, env=env, starttime=starttime)
+
+    def _block(self, reads, candidates):
+        require_rss()
+        return rss.lane_rss([c.pid for c in candidates], candidates=candidates,
+                            status_reader=lambda pid: reads.get(pid))
+
+    def test_the_pi_child_rss_wins_over_a_newer_wrapper(self) -> None:  # RSS 1
+        agent_dir = self.agent_dir(self.LANES["deepseek"])
+        wrapper = self._candidate(100, starttime=9000)
+        child = self._candidate(200, agent_dir, starttime=8000)
+        block = self._block({100: 200_000_000, 200: 1_099_511_627_776}, [wrapper, child])
+        self.assertEqual(block["pid"], 200)
+        self.assertEqual(block["rssBytes"]["state"], "measured")
+        self.assertEqual(block["rssBytes"]["value"], 1_099_511_627_776)
+        self.assertEqual(block["rssFlag"]["state"], "alert")
+        self.assertEqual(block["sessionAgeSeconds"]["state"], "cannot-measure")
+        self.assertIsNone(block["sessionAgeSeconds"]["value"])
+
+    def test_threshold_boundaries_are_named_constants(self) -> None:  # RSS 2
+        require_rss()
+        self.assertEqual(rss.RSS_WARN_BYTES, 800 * 1024 * 1024)
+        self.assertEqual(rss.RSS_ALERT_BYTES, 1536 * 1024 * 1024)
+        self.assertEqual(rss.rss_flag(800 * 1024 * 1024 - 1), "ok")
+        self.assertEqual(rss.rss_flag(800 * 1024 * 1024), "warn")
+        self.assertEqual(rss.rss_flag(1536 * 1024 * 1024 - 1), "warn")
+        self.assertEqual(rss.rss_flag(1536 * 1024 * 1024), "alert")
+
+    def test_a_missing_status_is_cannot_measure_never_zero(self) -> None:  # RSS 3
+        agent_dir = self.agent_dir(self.LANES["deepseek"])
+        block = self._block({}, [self._candidate(200, agent_dir)])
+        self.assertEqual(block["rssBytes"]["state"], "cannot-measure")
+        self.assertIsNone(block["rssBytes"]["value"])
+        self.assertNotEqual(block["rssBytes"]["value"], 0)
+        self.assertEqual(block["rssFlag"]["state"], "cannot-measure")
+
+    def test_no_pi_child_is_cannot_measure(self) -> None:  # RSS 4
+        block = self._block({100: 123_456_789}, [self._candidate(100)])
+        self.assertEqual(block["rssBytes"]["state"], "cannot-measure")
+        self.assertEqual(block["rssFlag"]["state"], "cannot-measure")
+        self.assertIn("PI_CODING_AGENT_DIR", block["reason"])
+
+    def test_no_live_process_is_cannot_measure(self) -> None:  # RSS 5
+        require_rss()
+        block = rss.lane_rss((), candidates=())
+        self.assertEqual(block["state"], "cannot-measure")
+        self.assertIn("no live foreground process", block["reason"])
+
+
+class DaemonRssPublicationTests(AgentDirFixture):
+    """The RSS evidence must reach the published lane record (swarm-u9vdg)."""
+
+    def _daemon(self, tmp_root, **kw):
+        paths = Paths(root=None)
+        paths.snapshot = None
+        paths.proc_root = self.proc_root
+        config = liveness.DaemonConfig(
+            output_path=os.path.join(tmp_root, "state", "liveness.json"),
+            interval_s=30.0)
+        return liveness.LivenessDaemon(
+            policy=guard.Policy(), paths=paths, config=config,
+            snapshot_loader=self.snapshot, clock=lambda: 1_800_000_000.0, **kw)
+
+    def test_the_daemon_publishes_rss_for_the_selected_pi_child(self) -> None:
+        agent_dir = self.agent_dir(self.LANES["deepseek"])
+        _write_proc(self.proc_root, 100, starttime=9000,
+                    env={"PI_ROOMS_NAME": "lane-100"},
+                    statusline="Name:\twrapper\nVmRSS:\t  195312 kB\n")
+        _write_proc(self.proc_root, 200, starttime=8000,
+                    env={"PI_ROOMS_NAME": "lane-200",
+                         "PI_CODING_AGENT_DIR": agent_dir},
+                    statusline="Name:\tpi\nVmRSS:\t1073741 kB\n")
+        daemon = self._daemon(
+            self.root,
+            process_info_provider=lambda pane: liveness.PaneProcess(
+                pane_id=pane, pids=(100, 200), group_id=100))
+        lane = daemon.tick()["lanes"]["wT:p1"]
+        block = lane["evidence"]["rss"]
+        self.assertEqual(block["pid"], 200, "the pi child must win over a newer wrapper")
+        self.assertEqual(block["rssBytes"]["value"], 1073741 * 1024)
+        self.assertEqual(block["rssFlag"]["state"], "warn")
+        json.dumps(lane)
+
+    def test_an_unreadable_status_is_published_cannot_measure(self) -> None:
+        agent_dir = self.agent_dir(self.LANES["deepseek"])
+        _write_proc(self.proc_root, 200, starttime=8000,
+                    env={"PI_ROOMS_NAME": "lane-200",
+                         "PI_CODING_AGENT_DIR": agent_dir})
+        daemon = self._daemon(
+            self.root,
+            process_info_provider=lambda pane: liveness.PaneProcess(
+                pane_id=pane, pids=(200,), group_id=200))
+        block = daemon.tick()["lanes"]["wT:p1"]["evidence"]["rss"]
+        self.assertEqual(block["rssBytes"]["state"], "cannot-measure")
+        self.assertIsNone(block["rssBytes"]["value"])
+        self.assertEqual(block["rssFlag"]["state"], "cannot-measure")
+
+    def test_an_rss_failure_still_publishes_the_field_shape(self) -> None:
+        def boom(pids):
+            raise OSError("boom")
+        daemon = self._daemon(
+            self.root,
+            process_info_provider=lambda pane: liveness.PaneProcess(
+                pane_id=pane, pids=(200,), group_id=200),
+            rss_provider=boom)
+        block = daemon.tick()["lanes"]["wT:p1"]["evidence"]["rss"]
+        self.assertEqual(block["rssBytes"]["state"], "cannot-measure")
+        self.assertIsNone(block["rssBytes"]["value"])
+        self.assertIn("boom", block["rssBytes"]["reason"])
+        self.assertEqual(block["rssFlag"]["state"], "cannot-measure")
+        json.dumps(block)
+
 
 
 if __name__ == "__main__":  # pragma: no cover

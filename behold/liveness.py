@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field as dc_field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import guard, lane_model, pane_content, session, util
+from . import guard, lane_model, pane_content, rss, session, util
 from .sources import Paths, herdr, herdr_capture, repo
 
 SCHEMA_VERSION = 1
@@ -502,6 +502,7 @@ class LivenessDaemon:
         process_info_provider: Callable[[str], PaneProcess] | None = None,
         pane_content_provider: Callable[[str], pane_content.PaneContent] | None = None,
         lane_model_provider: Callable[[Sequence[int]], Mapping[str, Any]] | None = None,
+        rss_provider: Callable[[Sequence[int]], Mapping[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
         herdr_executable: str | None = None,
     ) -> None:
@@ -514,6 +515,7 @@ class LivenessDaemon:
         self._process_info_provider = process_info_provider
         self._pane_content_provider = pane_content_provider
         self._lane_model_provider = lane_model_provider
+        self._rss_provider = rss_provider
         # A tick whose topology came from a file has no live pane behind it: a hash taken
         # there would describe a fixture, not the lane, so the evidence says so instead.
         self._pane_content_live = (
@@ -565,6 +567,16 @@ class LivenessDaemon:
         if self._lane_model_provider is not None:
             return self._lane_model_provider(pids)
         return lane_model.read_lane_model(pids, proc_root=self._proc_root())
+
+    def _rss(self, roots: Sequence[int]) -> dict[str, Any]:
+        """The lane's own pi process RSS (swarm-u9vdg). Evidence only: it never
+        reaches classify. The pid is the same selected pi child laneModel names
+        (see behold.rss); unmeasurable is cannot-measure, never 0.
+        """
+        pids = tuple(roots)
+        if self._rss_provider is not None:
+            return self._rss_provider(pids)
+        return rss.read_lane_rss(pids, proc_root=self._proc_root())
 
     def _proc_root(self) -> str:
         return self.paths.proc_root or "/proc"
@@ -767,6 +779,27 @@ class LivenessDaemon:
                 "reason": f"lane model read failed: {exc}",
             }
             missing.append(f"laneModel: {exc}")
+
+        # Per-lane resident memory (swarm-u9vdg, BEHOLD-RSS-ADDENDUM-20261211).
+        # VmRSS of the lane's own pi process (the same selected child laneModel
+        # names), published as evidence with ok/warn/alert. Never an input to
+        # classify, and never 0 when unmeasurable.
+        try:
+            evidence["rss"] = self._rss(roots)
+        except (LivenessError, guard.NotAllowed, OSError) as exc:
+            evidence["rss"] = {
+                "state": "cannot-measure",
+                "pid": pid,
+                "rssBytes": {"state": "cannot-measure", "value": None,
+                             "reason": f"rss read failed: {exc}"},
+                "rssFlag": {"state": "cannot-measure", "value": None,
+                            "reason": f"rss read failed: {exc}"},
+                "sessionAgeSeconds": {"state": "cannot-measure",
+                                      "value": None,
+                                      "reason": rss.SESSION_AGE_REASON},
+                "reason": f"rss read failed: {exc}",
+            }
+            missing.append(f"rss: {exc}")
 
         alive: bool | None
         if process is not None and not roots:
