@@ -62,6 +62,7 @@ class Entry:
     tools_added: list[str] = dc_field(default_factory=list)
     tools_removed: list[str] = dc_field(default_factory=list)
     tool_calls: list[str] = dc_field(default_factory=list)
+    tool_is_error: bool | None = None
     has_text: bool = False
     # non-message entries
     model_id: str | None = None
@@ -281,6 +282,7 @@ def _compact(raw: dict[str, Any]) -> Entry:
         entry.usage, entry.cost, entry.cost_total_from_provider = _usage(msg.get("usage"))
         entry.stop_reason = msg.get("stopReason") if isinstance(msg.get("stopReason"), str) else None
         entry.has_error_message = isinstance(msg.get("errorMessage"), str) and bool(msg["errorMessage"])
+        entry.tool_is_error = msg.get("isError") if isinstance(msg.get("isError"), bool) else None
         entry.duration_ms = _num(msg.get("durationMs"))
         entry.msg_ts_ms = _num(msg.get("timestamp"))
         sections = msg.get("sections")

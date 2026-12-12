@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field as dc_field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import guard, lane_model, pane_content, rss, session, util
+from . import guard, lane_model, pane_content, rss, session, stall, util
 from .sources import Paths, herdr, herdr_capture, repo
 
 SCHEMA_VERSION = 1
@@ -405,6 +405,8 @@ class SessionActivity:
     turn_started_ts: float | None = None
     chain_state: str | None = None
     tail_bytes: int = 0
+    stall_entries: tuple[session.Entry, ...] = ()
+    stall_window_covered: bool = True
     error: str | None = None
 
 
@@ -503,6 +505,8 @@ class LivenessDaemon:
         pane_content_provider: Callable[[str], pane_content.PaneContent] | None = None,
         lane_model_provider: Callable[[Sequence[int]], Mapping[str, Any]] | None = None,
         rss_provider: Callable[[Sequence[int]], Mapping[str, Any]] | None = None,
+        stall_provider: Callable[[str, Sequence[session.Entry], float], Mapping[str, Any]] | None = None,
+        lease_fact_provider: Callable[[str], Any] | None = None,
         clock: Callable[[], float] = time.time,
         herdr_executable: str | None = None,
     ) -> None:
@@ -516,6 +520,8 @@ class LivenessDaemon:
         self._pane_content_provider = pane_content_provider
         self._lane_model_provider = lane_model_provider
         self._rss_provider = rss_provider
+        self._stall_provider = stall_provider
+        self._lease_fact_provider = lease_fact_provider
         # A tick whose topology came from a file has no live pane behind it: a hash taken
         # there would describe a fixture, not the lane, so the evidence says so instead.
         self._pane_content_live = (
@@ -578,6 +584,41 @@ class LivenessDaemon:
             return self._rss_provider(pids)
         return rss.read_lane_rss(pids, proc_root=self._proc_root())
 
+    def _lease_fact(self, pane_id: str) -> Any:
+        """The injected bead-lease fact for one lane, or None.
+
+        Injected facts only (swarm-wr2ec): the daemon spawns no ``bd`` per
+        tick. A provider failure becomes an error fact, which
+        :func:`behold.stall.derive_lease` renders cannot-measure, so a
+        broken lease source never reads as a fresh lease.
+        """
+        if self._lease_fact_provider is None:
+            return None
+        try:
+            return self._lease_fact_provider(pane_id)
+        except Exception as exc:  # a consumer-supplied fact source must not kill the tick
+            return {"bead": None, "error": f"{exc.__class__.__name__}: {exc}"}
+
+    def _stall(self, pane_id: str, path: str, activity: SessionActivity,
+               now: float) -> dict[str, Any]:
+        """The lane's stall evidence (swarm-wr2ec). Evidence only: it never
+        reaches classify. The entries are the same bounded tail
+        ``_session_activity`` already read for sessionAgeSeconds this tick
+        -- no second read, no full-file read. Unmeasurable is
+        cannot-measure, never ok and never 0 (see behold.stall).
+        """
+        lease_fact = self._lease_fact(pane_id)
+        if self._stall_provider is not None:
+            block = dict(
+                self._stall_provider(path, tuple(activity.stall_entries), now))
+            block.setdefault("lease", stall.derive_lease(lease_fact, now))
+            return block
+        return stall.derive(
+            activity.stall_entries, now,
+            turn_started_ts=activity.turn_started_ts,
+            window_covered=activity.stall_window_covered,
+            lease_fact=lease_fact)
+
     def _proc_root(self) -> str:
         return self.paths.proc_root or "/proc"
 
@@ -630,6 +671,24 @@ class LivenessDaemon:
                 # would turn "created, never used" into "cannot measure".
                 last_ts = view.header_ts
                 last_kind = "session_header"
+            # Stall derivation (swarm-wr2ec) consumes this same tail: it
+            # is the only session read of the tick. The window flag says
+            # whether the tail reaches back across the whole error
+            # window, which is what makes a zero-success count a
+            # measurement instead of an absence (see behold.stall).
+            start_byte = 0
+            for diagnostic in view.diagnostics:
+                if diagnostic.startswith("tail_start_byte:"):
+                    try:
+                        start_byte = int(diagnostic.split(":", 1)[1])
+                    except ValueError:
+                        start_byte = 0
+            earliest_ts = min(
+                (entry.ts for entry in view.entries if entry.ts is not None),
+                default=None)
+            window_covered = start_byte == 0 or (
+                earliest_ts is not None
+                and earliest_ts <= self.clock() - stall.ERROR_WINDOW_S)
             activity = SessionActivity(
                 path=path,
                 stat_key=key,
@@ -638,6 +697,8 @@ class LivenessDaemon:
                 turn_started_ts=started,
                 chain_state=view.chain_state,
                 tail_bytes=view.bytes_read,
+                stall_entries=tuple(view.entries),
+                stall_window_covered=window_covered,
             )
         except guard.DeniedRead:
             raise
@@ -862,6 +923,33 @@ class LivenessDaemon:
                     max(0.0, now - activity.turn_started_ts), 3)
         else:
             missing.append("session: no agent_session path")
+
+        # Per-lane stall evidence from the session log (swarm-wr2ec):
+        # last progress, recent provider errors, and the two stalled
+        # arms, published beside rss. A provider retry loop keeps the
+        # session fresh, so classify reads working while this block can
+        # read stalled. Evidence only: never an input to classify, and
+        # cannot-measure (never ok, never 0) when the session is absent
+        # or unreadable. The lease cross-check is injected facts only.
+        try:
+            if not session_path:
+                evidence["stall"] = stall.cannot_measure_block(
+                    "no agent_session path for this lane: stall cannot "
+                    "be measured from a session log",
+                    lease_fact=self._lease_fact(pane_id), now=now)
+            elif activity.error:
+                evidence["stall"] = stall.cannot_measure_block(
+                    f"session unreadable ({activity.error}): stall "
+                    "cannot be measured",
+                    lease_fact=self._lease_fact(pane_id), now=now)
+            else:
+                evidence["stall"] = self._stall(
+                    pane_id, session_path, activity, now)
+        except (LivenessError, guard.NotAllowed, OSError) as exc:
+            evidence["stall"] = stall.cannot_measure_block(
+                f"stall read failed: {exc}",
+                lease_fact=self._lease_fact(pane_id), now=now)
+            missing.append(f"stall: {exc}")
 
         worktree_paths, worktree_path_source = self._workspace_paths(snapshot, workspace_id)
         worktree_age: float | None = None
