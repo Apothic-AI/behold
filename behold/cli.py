@@ -834,6 +834,9 @@ class Runner:
             "files_parsed": ctx.session_reads["parsed"],
             "loads_requested": ctx.session_reads["requested"],
             "deduped": ctx.session_reads["deduped"],
+            "session_cache_evicted": ctx.session_reads.get("evicted", 0),
+            "session_cache_retained_entries": ctx.session_reads.get(
+                "retained_entries", 0),
             "note": ("one parse per distinct session file per run; a file named twice by one "
                      "lane (pin + lane record) or shared by two lanes is parsed once"
                      if self.read_sessions else

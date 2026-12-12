@@ -714,15 +714,17 @@ def load(
     *,
     leaf_hint: str | None = None,
 ) -> SessionView:
-    result = util.read_jsonl(path, policy, "session")
+    # Stream and compact one entry at a time (swarm-xvaqz): retaining every
+    # raw dict on top of the compact view held the whole file twice over.
+    stats = util.JsonlResult()
     header = None
-    entries_raw: list[dict[str, Any]] = []
-    for raw in result.entries:
+    entries: list[Entry] = []
+    for raw in util.iter_jsonl_counted(path, policy, "session", stats):
         if raw.get("type") == "session" and header is None:
             header = raw
             continue
-        entries_raw.append(raw)
-    entries = [_compact(raw) for raw in entries_raw]
+        entries.append(_compact(raw))
+    result = stats
     diagnostics: list[str] = []
     # Version 1 sessions are a linear sequence with no id/parentId (pi auto-migrates them on
     # load). Reading one means synthesizing the same linear chain, not reporting "no leaf".

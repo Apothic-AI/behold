@@ -18,6 +18,7 @@ import os
 import time
 import dataclasses
 from dataclasses import dataclass, field as dc_field
+from collections import OrderedDict
 from typing import Any, Callable, Sequence
 
 from . import field as F
@@ -173,6 +174,18 @@ def _refuse_ambiguous(selection: LaneSelection) -> None:
         selector=selection.selector, candidates=pane_ids)
 
 
+#: Bounds for the per-run session cache (swarm-xvaqz, MEMCAP-20261212). A
+#: roster retains at most this many parsed session views and this many
+#: compact entries in total; the least-recently-used view is evicted past
+#: either bound, and a single view larger than the entry bound is returned
+#: to its caller but not retained at all (a later request re-parses it).
+#: Correctness is unaffected either way -- the cache is a parse dedupe, not
+#: a result cache -- but peak memory stops tracking the fleet session
+#: history for the length of a run.
+SESSION_CACHE_MAX_FILES = 8
+SESSION_CACHE_MAX_ENTRIES = 250000
+
+
 @dataclass
 class Context:
     paths: Paths
@@ -208,23 +221,37 @@ class Context:
     #: One parse per session file per run, keyed by resolved path: a session can be named
     #: twice by one lane (pin + lane record, two spellings of one file) and shared by two
     #: lanes, and neither is a reason to parse it twice.
-    session_cache: dict[str, session.SessionView] = dc_field(default_factory=dict)
+    session_cache: OrderedDict[str, session.SessionView] = dc_field(
+        default_factory=OrderedDict)
+    session_cache_max_files: int = SESSION_CACHE_MAX_FILES
+    session_cache_max_entries: int = SESSION_CACHE_MAX_ENTRIES
     session_reads: dict[str, int] = dc_field(
-        default_factory=lambda: {"requested": 0, "parsed": 0, "deduped": 0})
+        default_factory=lambda: {"requested": 0, "parsed": 0, "deduped": 0,
+                                 "evicted": 0, "retained_entries": 0})
     _settings: dict[str, dict[str, Any]] = dc_field(default_factory=dict)
     _crons: dict[str, dict[str, Any]] = dc_field(default_factory=dict)
 
     def load_session(self, path: str, policy: guard.Policy) -> session.SessionView:
-        """The one session loader for a run, deduped by resolved path."""
+        """The one session loader for a run, deduped by resolved path, LRU-bounded."""
         key = util.realpath(path)
         self.session_reads["requested"] += 1
         cached = self.session_cache.get(key)
         if cached is not None:
             self.session_reads["deduped"] += 1
+            self.session_cache.move_to_end(key)
             return cached
         view = session.load(path, policy, leaf_hint=self.leaf_hint)
-        self.session_cache[key] = view
         self.session_reads["parsed"] += 1
+        if len(view.entries) <= self.session_cache_max_entries:
+            self.session_cache[key] = view
+            self.session_reads["retained_entries"] += len(view.entries)
+            while self.session_cache and (
+                len(self.session_cache) > self.session_cache_max_files
+                or self.session_reads["retained_entries"] > self.session_cache_max_entries
+            ):
+                _old_key, old_view = self.session_cache.popitem(last=False)
+                self.session_reads["retained_entries"] -= len(old_view.entries)
+                self.session_reads["evicted"] += 1
         return view
 
     def time(self, name: str, started: float) -> None:

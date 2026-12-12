@@ -156,3 +156,58 @@ def iter_jsonl_stream(path: str, policy: Any, chunk: int = 1 << 20) -> Iterator[
                 obj = None
             if isinstance(obj, dict):
                 yield obj
+
+
+def iter_jsonl_counted(
+    path: str,
+    policy: Any,
+    purpose: str = "session",
+    stats: JsonlResult | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield parsed JSONL objects one at a time, counting exactly as read_jsonl.
+
+    The streaming counterpart used by the roster path: each raw object is
+    handed to the caller and can be compacted and discarded before the next
+    line is read, so peak memory tracks the largest line plus the compact
+    view, never the whole file. The stats object (created when not supplied)
+    carries bytes_read, lines, malformed, partial_tail and duplicate_ids
+    with the same semantics as read_jsonl; its entries list stays empty by
+    design -- retaining every raw object is the thing this exists to avoid.
+    The caller must exhaust the iterator for counts and the file handle to
+    complete; session.load always does.
+    """
+    policy.check_path(path, purpose)
+    result = stats if stats is not None else JsonlResult()
+    seen: set[str] = set()
+    newline = bytes([10])
+    with open(path, "rb") as fh:
+        pending = fh.readline()
+        while pending:
+            result.bytes_read += len(pending)
+            ended_newline = pending.endswith(newline)
+            following = fh.readline()
+            is_last = not following
+            line = pending.strip()
+            pending = following
+            if not line:
+                continue
+            result.lines += 1
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                # Same rule as read_jsonl: a bad final line is a partially
+                # written tail (dropped), any other bad line is malformed.
+                if is_last and (not ended_newline or result.lines > 1):
+                    result.partial_tail = True
+                else:
+                    result.malformed += 1
+                continue
+            if not isinstance(obj, dict):
+                result.malformed += 1
+                continue
+            entry_id = obj.get("id")
+            if isinstance(entry_id, str):
+                if entry_id in seen:
+                    result.duplicate_ids += 1
+                seen.add(entry_id)
+            yield obj
