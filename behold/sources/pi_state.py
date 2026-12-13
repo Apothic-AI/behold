@@ -529,6 +529,26 @@ def mode_drift(
                     {"key": key, "state": "unverifiable", "reason": "definition scope not derivable"}
                 )
                 continue
+        # A prompt that lives in the sibling <key>.md (swarm-dx0st): the JSON no
+        # longer carries it. Read it through the same guard funnel, normalised as
+        # the loader normalises (one leading BOM dropped, trimmed unless
+        # replace_final); carrying both is the loader's refusal, so unverifiable.
+        _md = path[:-5] + ".md" if path.endswith(".json") else path + ".md"
+        if os.path.isfile(_md):
+            if "systemPrompt" in raw:
+                results.append({"key": key, "state": "unverifiable",
+                                  "reason": "systemPrompt set beside sibling .md"})
+                continue
+            try:
+                _text = guard.read_text(_md, policy, "mode-definition")
+            except (OSError, ValueError) as exc:
+                results.append({"key": key, "state": "unverifiable", "reason": f"unreadable:{exc.__class__.__name__}"})
+                continue
+            if _text[:1] == "\ufeff":
+                _text = _text[1:]
+            _prompt = _text if raw.get("promptStrategy") == "replace_final" else _text.strip()
+        else:
+            _prompt = raw.get("systemPrompt")
         mode = dict(raw)
         mode.setdefault("key", key)
         mode["scope"] = resolved_scope
@@ -541,7 +561,7 @@ def mode_drift(
                     "label": mode.get("label"),
                     "description": mode.get("description"),
                     "promptStrategy": mode.get("promptStrategy"),
-                    "systemPrompt": mode.get("systemPrompt"),
+                    "systemPrompt": _prompt,
                     "requires": mode.get("requires") or [],
                     "conflictsWith": mode.get("conflictsWith") or [],
                     "before": mode.get("before") or [],
