@@ -53,6 +53,7 @@ never a fleet store path) plus the narrow write scope in :mod:`behold.guard`. Se
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -120,6 +121,22 @@ DEFAULT_FRESHNESS_S = 120.0
 
 #: SQLite busy timeout in milliseconds: concurrent writers wait instead of failing.
 BUSY_TIMEOUT_MS = 5000
+
+#: Suffix of the singleflight derivation lock file, beside the cache database
+#: (``behold.db`` -> ``behold.db.lock``). One lock per cache path, so concurrent
+#: live roster processes using the same cache serialize their census derivations.
+DERIVATION_LOCK_SUFFIX = ".lock"
+
+#: How long a live follower waits for the derivation lock before failing with a
+#: named timeout. 180 s: a healthy live derivation is seconds to tens of seconds
+#: (a pathological cold census measured ~30 s of sequential node waits before
+#: the concurrent build landed), so 180 s lets a follower outlast any plausible
+#: leader while still failing loudly instead of piling up unbounded. Overridable
+#: per run via ``BEHOLD_DERIVATION_LOCK_WAIT_S`` / ``derivation_lock_wait_s``.
+DERIVATION_LOCK_WAIT_S = 180.0
+
+#: Poll interval while waiting for the derivation lock (flock has no timed wait).
+DERIVATION_LOCK_POLL_S = 0.05
 
 # --- freshness vocabulary ----------------------------------------------------------------
 
@@ -480,6 +497,131 @@ def _prune_spool_file(path: str) -> bool:
         return False
 
 
+def derivation_lock_path(db_path: str | None = None) -> str:
+    """The singleflight derivation lock file beside a cache database.
+
+    The rule is purely textual — the absolute cache path plus
+    :data:`DERIVATION_LOCK_SUFFIX` — so every live process that resolves the
+    same cache (the default path, ``$BEHOLD_CACHE_DB``, or ``--cache-db``)
+    contends on the same lock, and processes on different caches never do.
+    """
+    base = os.path.abspath(os.path.expanduser(db_path or default_db_path()))
+    return base + DERIVATION_LOCK_SUFFIX
+
+
+class DerivationLockTimeout(TimeoutError):
+    """A follower waited the full bound for the derivation lock and gave up.
+
+    The message names the lock path and the wait bound: a timeout that cannot
+    say what it waited on, or for how long, is not actionable.
+    """
+
+    def __init__(self, lock_path: str, wait_s: float):
+        self.lock_path = lock_path
+        self.wait_s = float(wait_s)
+        super().__init__(
+            f"timed out after {self.wait_s:g}s waiting for the derivation lock "
+            f"{lock_path} (singleflight: another live behold roster derivation "
+            f"holds it and did not finish within the {self.wait_s:g}s wait bound; "
+            f"raise it with BEHOLD_DERIVATION_LOCK_WAIT_S)")
+
+
+class DerivationLock:
+    """An exclusive cross-process ``flock`` held for one live derivation.
+
+    ``flock`` has no timed wait, so acquisition polls with ``LOCK_NB`` against
+    a monotonic deadline. The kernel releases the lock when the holding process
+    dies (the fd is closed by the OS), so a dead leader cannot wedge followers
+    beyond the wait bound. :meth:`release` is idempotent and safe to call from
+    ``close()`` on success, error and exception paths.
+    """
+
+    def __init__(self, lock_path: str, *, wait_s: float | None = None):
+        self.lock_path = os.path.abspath(os.path.expanduser(lock_path))
+        self.wait_s = DERIVATION_LOCK_WAIT_S if wait_s is None else float(wait_s)
+        self._fd: int | None = None
+        self.waited = False
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> bool:
+        """Take the lock, waiting at most ``wait_s``. Returns True if it waited."""
+        if self._fd is not None:
+            return self.waited
+        parent = os.path.dirname(self.lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        deadline = time.monotonic() + max(0.0, self.wait_s)
+        waited = False
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise DerivationLockTimeout(self.lock_path, self.wait_s)
+                    waited = True
+                    time.sleep(DERIVATION_LOCK_POLL_S)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        self.waited = waited
+        return waited
+
+    def release(self) -> None:
+        """Release the lock (unlock + close). Idempotent."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> "DerivationLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.release()
+        return False
+
+
+def fresh_cached_snapshot(db_path: str | None = None, *,
+                          now: float | None = None,
+                          freshness_s: float = DEFAULT_FRESHNESS_S) -> CacheRead | None:
+    """The cached topology iff it is *fresh* right now, else ``None``.
+
+    This is the singleflight follower-reuse rule, stated once: after waiting
+    for the derivation lock, a follower whose cache mode allows cache use
+    re-reads the cache read-only and reuses the leader's topology iff
+    :meth:`Cache.read_herdr_snapshot` judges it ``fresh`` — wall-clock age
+    ``<= freshness_s`` (default :data:`DEFAULT_FRESHNESS_S`, 120 s) at the
+    moment of the re-check. Absent, stale, unreadable or wrong-schema rows are
+    all ``None``: the follower derives its own topology instead.
+    """
+    cache = Cache(db_path, readonly=True)
+    try:
+        if not cache.exists():
+            return None
+        read = cache.read_herdr_snapshot(
+            now=time.time() if now is None else now, freshness_s=freshness_s)
+        if read.state != FRESH or not isinstance(read.value, dict):
+            return None
+        return read
+    except (CacheError, sqlite3.Error, OSError, ValueError):
+        return None
+    finally:
+        cache.close()
+
+
 def deny_file_path(db_path: str) -> str:
     """Where the admission map is published for the reporter."""
     return admission.admission_path(db_path)
@@ -769,6 +911,9 @@ class CacheRead:
     mono_epoch: float | None = None
     #: How far the reporter's wall clock and its monotone clock disagree, in seconds.
     clock_skew_s: float | None = None
+    #: Wall-clock epoch of the observation, when the row carries one. The
+    #: singleflight follower reuse stamps its topology provenance from this.
+    observed_at_epoch: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1382,6 +1527,7 @@ class Cache:
             state=FRESH if age <= freshness_s else STALE,
             value=payload,
             observed_at=row["observed_at"],
+            observed_at_epoch=observed_epoch,
             age_s=age,
             seq=int(row["seq"]),
             sha256=row["sha256"],

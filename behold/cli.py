@@ -55,6 +55,28 @@ RUN_MODES = ("fixture", "snapshot", "live")
 #: mtime is weak provenance, so the roster says "stale" rather than "current".
 TOPOLOGY_STALE_S = 300.0
 
+#: Environment override for :data:`behold.cache.DERIVATION_LOCK_WAIT_S`.
+DERIVATION_LOCK_WAIT_ENV = "BEHOLD_DERIVATION_LOCK_WAIT_S"
+
+
+def _resolve_derivation_lock_wait_s(explicit: float | None) -> float:
+    """The singleflight wait bound: explicit argument, else env, else the default.
+
+    An unparseable or negative value falls back to the named default rather
+    than failing a roster over a tuning knob.
+    """
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get(DERIVATION_LOCK_WAIT_ENV)
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return cache_mod.DERIVATION_LOCK_WAIT_S
+        if value >= 0:
+            return value
+    return cache_mod.DERIVATION_LOCK_WAIT_S
+
 
 #: Lanes built concurrently. Each lane's mode-drift check spawns a `node` one-liner whose
 #: ~450 ms is almost entirely TypeScript strip + script parse, so the roster's cost used to
@@ -260,7 +282,8 @@ class Runner:
     def __init__(self, args: argparse.Namespace, policy: guard.Policy, *,
                  snapshot: herdr.Snapshot | None = None,
                  capture: herdr_capture.CaptureResult | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 derivation_lock_wait_s: float | None = None):
         self.args = args
         self.policy = policy
         self.paths = _paths_from_args(args)
@@ -299,9 +322,32 @@ class Runner:
         #: and pane->workspace mapping. It is published for the reporter and used by the
         #: ingester, so both refuse exactly the lanes the roster refuses.
         self.admission: admission.AdmissionMap | None = None
+        #: Wait bound for the singleflight derivation lock.
+        self._derivation_lock_wait_s = _resolve_derivation_lock_wait_s(
+            derivation_lock_wait_s)
+        #: The cross-process derivation lock for a live run, or ``None`` for an
+        #: offline run (fixture tree / snapshot file / reused watch snapshot),
+        #: which must not touch the operator cache directory just to lock.
+        self.derivation_lock: cache_mod.DerivationLock | None = None
+        #: Whether acquiring the lock waited behind another live derivation.
+        self.singleflight_waited = False
+        self._reused_cached_topology = False
+        self._cached_topology_read: cache_mod.CacheRead | None = None
+        if snapshot is None:
+            self._acquire_derivation_lock()
         # The cache is opened before the snapshot is loaded: a capture writes its topology
         # into the cache, so the cache has to exist first.
         self._cache_open()
+        try:
+            self._finish_init(snapshot)
+        except BaseException:
+            # A half-built runner must not leak the flock: a failed capture or a
+            # refused snapshot would otherwise wedge every follower until this
+            # process exits.
+            self._release_derivation_lock()
+            raise
+
+    def _finish_init(self, snapshot: herdr.Snapshot | None) -> None:
         if snapshot is not None:
             # A watch iteration reuses the snapshot the first runner captured: herdr is
             # asked once per run, not once per iteration. The snapshot keeps its own
@@ -309,6 +355,8 @@ class Runner:
             # iteration publishes is stamped with the moment the topology was really
             # seen, and it ages from there.
             self.snapshot = snapshot
+        elif self._reused_cached_topology:
+            self.snapshot = self._snapshot_from_cache()
         else:
             self.snapshot = self._load_snapshot()
         # The holds come from the transport's own published content policy, not from this
@@ -321,18 +369,78 @@ class Runner:
         # is filtered by the policy's holds and the map's placement, so a held
         # workspace's, a reserved tab's or a reserved pane's metadata is never written.
         self.admission = self._build_admission()
-        self._cache_store_topology(self.snapshot.raw, self.snapshot.source)
+        if not self._reused_cached_topology:
+            # A reused topology is not re-stamped: its cached observation moment
+            # stays the leader's, or the row would look freshly observed forever.
+            self._cache_store_topology(self.snapshot.raw, self.snapshot.source)
         # Admission-gated pil access: no directory walk, one candidate file per admitted lane,
         # and a denied lane never reaches the open at all.
-        self.pil = identity.PilAccess(self.paths.pil_dir or None, policy)
+        self.pil = identity.PilAccess(self.paths.pil_dir or None, self.policy)
         # The fleet role records are a source of their own: a lane's role is never inferred
         # from its name, so it is either read here or reported absent/unknown.
-        self.roles = pil_roles.RoleAccess(self.paths.roles_dir or None, policy)
+        self.roles = pil_roles.RoleAccess(self.paths.roles_dir or None, self.policy)
         self.models = pi_state.model_catalog(
-            [self.paths.models_registry, self.paths.models_store], policy)
+            [self.paths.models_registry, self.paths.models_store], self.policy)
         recent = str(self.paths.state_dir) + "/dagr/recent" if self.paths.state_dir else None
-        self.dagr = fleet_state.load_dagr_runs(recent, policy)
-        self.beads = fleet_state.load_beads(self.paths.beads_file, policy)
+        self.dagr = fleet_state.load_dagr_runs(recent, self.policy)
+        self.beads = fleet_state.load_beads(self.paths.beads_file, self.policy)
+
+    # -- the singleflight derivation lock ------------------------------------------------
+
+    def _acquire_derivation_lock(self) -> None:
+        """Serialize live derivations fleet-wide (singleflight).
+
+        Only a live run locks, and always — including ``--cache off``, which
+        skips reading/writing the cache DB but must not bypass serialization
+        (the Dec 16 overlap). Offline runs never reach here, so they never
+        create the lock file in the operator cache directory.
+
+        A follower that waited re-checks cache freshness once it holds the
+        lock (:func:`behold.cache.fresh_cached_snapshot`): if the leader's
+        topology row is fresh (age ``<= DEFAULT_FRESHNESS_S``) and this run's
+        cache mode allows cache use, the follower reuses that topology
+        instead of capturing again. ``--cache off`` never reads the cache.
+        """
+        if self.mode != "live":
+            return
+        lock = cache_mod.DerivationLock(
+            cache_mod.derivation_lock_path(self.cache_path),
+            wait_s=self._derivation_lock_wait_s)
+        try:
+            # Lock-file creation honours the same write scope as the cache family.
+            with self._cache_scope():
+                waited = lock.acquire()
+        except cache_mod.DerivationLockTimeout as exc:
+            raise SourceError(str(exc)) from exc
+        self.derivation_lock = lock
+        self.singleflight_waited = waited
+        if waited and self.cache_mode != "off":
+            fresh = cache_mod.fresh_cached_snapshot(self.cache_path, now=time.time())
+            payload = fresh.value if fresh is not None else None
+            if (isinstance(payload, dict) and payload.get("protocol") == 22
+                    and all(isinstance(payload.get(k), list)
+                            for k in ("workspaces", "tabs", "panes", "agents"))):
+                self._reused_cached_topology = True
+                self._cached_topology_read = fresh
+
+    def _release_derivation_lock(self) -> None:
+        lock = getattr(self, "derivation_lock", None)
+        if lock is not None:
+            lock.release()
+
+    def _snapshot_from_cache(self) -> herdr.Snapshot:
+        """The leader's cached topology, kept with the leader's observation moment."""
+        read = self._cached_topology_read
+        assert read is not None and isinstance(read.value, dict)
+        snap = herdr.parse_document(read.value, "cache (singleflight reuse)", self.policy)
+        epoch = read.observed_at_epoch or time.time()
+        snap.observation = herdr.Observation(
+            kind="cache_snapshot",
+            at_epoch=epoch,
+            at=read.observed_at or util.iso(epoch),
+            source="cache_row",
+            source_epoch=epoch)
+        return snap
 
     # -- the snapshot -------------------------------------------------------------------
 
@@ -497,7 +605,11 @@ class Runner:
             }
         age = max(0.0, now - float(source_epoch))
         stale = age > TOPOLOGY_STALE_S
-        if observed.kind == "live_capture":
+        if observed.kind == "cache_snapshot":
+            note = ("the topology was reused from the cache written by the live "
+                    "derivation this run waited behind (singleflight reuse); its "
+                    "age is the cached observation's age, not a new observation")
+        elif observed.kind == "live_capture":
             note = ("the roster made this capture in this run: the moment is the "
                     "capture's own clock, not a file's mtime")
         else:
@@ -525,6 +637,9 @@ class Runner:
         return guard.cache_write_scope(
             [path, path + "-wal", path + "-shm", path + "-journal",
              deny,
+             # The singleflight lock file beside the cache: created/opened under
+             # this same scope, by live runs only (including --cache off).
+             cache_mod.derivation_lock_path(path),
              # The admission map is published atomically: a temp file and a rename. The
              # temp file's name carries this process's pid, so the scope names it
              # exactly -- no pattern, no other file in the directory.
@@ -608,10 +723,13 @@ class Runner:
             self.cache, mode=self.cache_requested, enabled=self.cache is not None)
 
     def close(self) -> None:
-        """Close the cache connection this runner owns."""
-        if self.cache is not None:
-            self.cache.close()
-            self.cache = None
+        """Close the cache connection and release the derivation lock."""
+        try:
+            if self.cache is not None:
+                self.cache.close()
+                self.cache = None
+        finally:
+            self._release_derivation_lock()
 
     def pane_content_reader(self) -> tuple[Any, str]:
         """The H-7 reader for this run, or ``None`` and the reason there is none.
@@ -1070,7 +1188,20 @@ def _run_roster(args: argparse.Namespace, *,
     )
     with guard.enforce():
         runner = Runner(args, policy, clock=clock)
+        try:
+            return _run_roster_locked(args, policy, runner, clock=clock)
+        finally:
+            # Released on success, error and exception paths alike; close() is
+            # idempotent, so the explicit closes in the body stay harmless.
+            runner.close()
+    return EXIT_OK
 
+
+def _run_roster_locked(args: argparse.Namespace, policy: guard.Policy, runner: Runner, *,
+                       clock: Callable[[], float] = time.time) -> int:
+    # The body below keeps its former indentation: it is the former _run_roster
+    # body, moved verbatim so the diff stays reviewable.
+    if True:
         def _render(doc: dict[str, Any]) -> str:
             """Markdown for this run, honouring both the lane selector and the projection.
 
