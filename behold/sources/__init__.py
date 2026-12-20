@@ -34,6 +34,9 @@ class Paths:
     profiles_dir: str | None = None
     agent_dir: str | None = None
     state_dir: str | None = None
+    #: behold's own state directory; the compaction store lives under it. ``state_dir`` is the
+    #: fleet's ``state/`` tree in fixture mode and the pi agent dir live, so it cannot serve.
+    behold_state_dir: str | None = None
     beads_file: str | None = None
     models_store: str | None = None
     #: pi's provider registry (``models.json``): the file pi resolves a context window
@@ -58,6 +61,7 @@ class Paths:
         p.profiles_dir = os.path.join(root, "profiles")
         p.agent_dir = os.path.join(root, "agent")
         p.state_dir = os.path.join(root, "state")
+        p.behold_state_dir = os.path.join(root, "behold")
         p.beads_file = os.path.join(root, "state", "beads", "issues.json")
         p.models_store = os.path.join(root, "models-store.json")
         p.models_registry = os.path.join(root, "models.json")
@@ -79,6 +83,7 @@ class Paths:
         p.profiles_dir = os.path.join(home, ".pi-profile-switch/profiles")
         p.agent_dir = os.path.join(home, ".pi/agent")
         p.state_dir = os.path.join(home, ".pi/agent")
+        p.behold_state_dir = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"), "behold")
         p.beads_file = None  # bd would be a subprocess; live beads is a remaining gate
         # Both catalogues are real files in the agent dir. The registry is the one pi
         # resolves against; the store is a cache that carries no subrouter-* provider.

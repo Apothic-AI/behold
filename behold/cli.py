@@ -36,6 +36,7 @@ from . import cache as cache_mod
 from . import field as F
 from . import guard, identity, lane as lane_mod, pane_content, render, util, watch
 from . import admission
+from . import compactions
 from . import workspaces as workspaces_mod
 from .sources import Paths, SourceError, fleet_state, herdr, herdr_capture, pi_state, pil_roles, mode_composed
 
@@ -196,6 +197,21 @@ def build_parser() -> argparse.ArgumentParser:
     roster.add_argument("--deny-pane", action="append", default=[],
                         help="additional reserved pane id (never removes a default)")
 
+    comp = sub.add_parser(
+        "compactions",
+        help="the lane compaction history: list it, backfill it from session logs, or prune it",
+        description="List the recorded compactions (default), backfill a Pi session log into the "
+                    "store, or prune sessions older than the retention window. Output is JSON.")
+    comp.add_argument("action", nargs="?", default="list", choices=("list", "backfill", "prune"))
+    comp.add_argument("paths", nargs="*", help="backfill: Pi session .jsonl files")
+    comp.add_argument("--state-dir", help="behold state directory (default: $XDG_STATE_HOME/behold, "
+                                          "or ~/.local/state/behold)")
+    comp.add_argument("--lane", help="list: one lane by name or pane id; backfill: the lane name to record")
+    comp.add_argument("--session", help="list: one Pi session id")
+    comp.add_argument("--limit", type=int, default=compactions.VIEW_CAP, help="list: newest events to print")
+    comp.add_argument("--days", type=int, default=compactions.RETENTION_DAYS,
+                      help="prune: retention window in days")
+    comp.add_argument("--dry-run", action="store_true", help="prune: report what would be removed")
     daemon = sub.add_parser(
         "daemon",
         help="publish lane liveness continuously (the one Behold process that writes)",
@@ -300,6 +316,8 @@ class Runner:
         #: parses every session; a projection that names no session-derived field parses
         #: no session at all.
         self.projection = render.parse_projection(fields=args.fields, summary=args.summary)
+        self.compactions_full = bool(getattr(args, "full", False)) or (
+            self.projection is not None and "K-2" in self.projection.field_ids)
         self.read_sessions = self.projection is None or self.projection.needs_session
         #: Whether a projection excluded H-7 (a cost decision, not a field state: the
         #: projection itself omits the field; the reason only explains an H-7 that is
@@ -762,6 +780,7 @@ class Runner:
             snapshot=self.snapshot,
             as_of=self.as_of,
             as_of_iso=self.as_of_iso,
+            compactions_full=self.compactions_full,
             pil=self.pil,
             roles=self.roles,
             models=self.models,
@@ -1094,9 +1113,11 @@ def main(argv: Sequence[str] | None = None, *,
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw:
         raw = ["roster"]
-    elif raw[0] not in ("roster", "daemon", "--version", "-h", "--help"):
+    elif raw[0] not in ("roster", "daemon", "compactions", "--version", "-h", "--help"):
         raw = ["roster", *raw]
     args = parser.parse_args(raw)
+    if args.command == "compactions":
+        return compactions.run_cli(args)
     if args.command == "daemon":
         return _run_daemon(args, clock=clock)
     if args.command in (None, "roster"):

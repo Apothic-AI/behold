@@ -487,6 +487,10 @@ The first line is `behold --help`, the second is `behold roster --help`, both ve
 
 `behold --version` prints `behold 0.2.0-ft67`. The version lives in `behold/__init__.py::__version__` and `behold/render.py::VERSION`, which must agree; `tests/test_version_truth.py` fails if a documented version string drifts from them.
 
+### The `compactions` subcommand
+
+`behold compactions` prints the recorded history as JSON. `--lane <name or pane>` filters to one lane, `--session <id>` to one Pi session, and `--limit N` caps the output. `behold compactions backfill <session.jsonl>... [--lane NAME]` reads Pi session logs written before the extension existed and writes their compactions into the store with reason `unknown`; running it again replaces the same file. `behold compactions prune [--days 90] [--dry-run]` removes whole sessions whose newest record is older than the window.
+
 ### The `--summary` preset
 
 `--summary` names this selection and nothing else; the document repeats the selection and
@@ -998,6 +1002,10 @@ nothing it may not write" above.
 **It is not installed.** It ships in this repository; nothing on this machine loads it, and
 no lane writes a spool record yet. Installing it fleet-wide is a separate, reviewed step —
 see `pi-extension/README.md` for the exact status.
+
+### The compaction history extension
+
+`pi-extension/compaction-history.ts` writes one record per compaction for the `K-1` and `K-2` fields. On `session_compact` it records the trigger reason, the entry id and timestamp, the tokens before the fold, the model's context window and the summarizer that pi-auto-compact's config resolves for the session model. On the first assistant turn after the fold it records the tokens the lane carried into that turn. Records go to `$XDG_STATE_HOME/behold/compactions/<session-id>.jsonl`, one file per session. They hold no message or summary text, the extension fails open, and it does not change pi-auto-compact or pi core. Set `BEHOLD_COMPACTIONS_DIR` to write elsewhere. Pi does not persist which model wrote a summary, so the summarizer field is labelled `configured` rather than confirmed.
 
 ## Reading the output
 
@@ -1627,6 +1635,10 @@ The join is deliberately strict, and the field says how strict it was:
 * Without a validated session identity the join refuses outright, with
   `identity_untrusted:<reason>` or `session_identity_not_validated`. An unvalidated
   attribution is worse than a count of zero with a reason.
+
+### K: compaction history
+
+`K-1` is the lane's newest two compactions, newest first. Each shows the trigger reason (`threshold`, `overflow`, `manual`, or `unknown` for an entry backfilled from a session log), the tokens before the fold, the context window and the utilisation, the tokens the lane carried into its next turn, the configured summarizer, and the interval since the previous compaction in the same session. Two derived flags sit beside them. `back_to_back` is set when that interval is at most 300 s, or the context refilled by at most 10% of the window before the trigger. `thrash` is set when the lane's last three compactions share one session and both pairs are back-to-back. A lane with no record shows `absent`, not zero. `K-2` is the full history and is opt-in: name it with `--fields K-2`, or pass `--full`. Both read the store under `$XDG_STATE_HOME/behold/compactions`, never a session file. The thresholds were measured on 645 consecutive pairs in the Pi session logs (`DECISIONS.md`, 2026-12-16).
 
 ### Runtime-only pending
 

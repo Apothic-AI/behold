@@ -305,6 +305,10 @@ The extension is written to the fleet's extension conventions (best-effort, atom
 writes, swallowed failures), but *shipping* it is a separate decision: it makes every lane
 write a file, and that needs the SI review this tranche explicitly leaves open.
 
+## Compaction history (`compaction-history.ts`)
+
+A second companion extension, `compaction-history.ts`, records each lane compaction for the roster's `K-1` and `K-2` fields (`behold/compactions.py`). On `session_compact` it appends the trigger reason, the entry id and timestamp, the tokens before the fold, the model's context window and the configured summarizer to `$XDG_STATE_HOME/behold/compactions/<session-id>.jsonl`. On the first assistant turn after the fold it appends the tokens the lane carried into that turn. It writes no message or summary text, fails open, and changes neither pi-auto-compact nor pi core. `BEHOLD_COMPACTIONS_DIR` overrides the directory. The summarizer is the one pi-auto-compact's config resolves for the session model, labelled `configured`, because pi-auto-compact does not persist the summarizer it used.
+
 ## Uninstalling
 
 Delete the file and set `BEHOLD_STATE_ENABLED=0`. The spool files and the cache database

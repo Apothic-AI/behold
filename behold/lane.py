@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 from . import field as F
 from . import cache as cache_mod
+from . import compactions
 from . import guard, identity, pane_content, procfs, session, util
 from .sources import Paths, fleet_state, herdr, pi_state, repo
 
@@ -203,6 +204,16 @@ class Context:
     beads: list[dict[str, Any]] = dc_field(default_factory=list)
     timings: dict[str, list[float]] = dc_field(default_factory=dict)
     diagnostics: list[dict[str, Any]] = dc_field(default_factory=list)
+    #: K-2 is opt-in: the full compaction history is built only when a projection names it or
+    #: ``--full`` is given. K-1 (the newest two) is always built.
+    compactions_full: bool = False
+    #: The compaction store, read once per run by :meth:`compaction_index`.
+    compaction_cache: Any = None
+
+    def compaction_index(self) -> "compactions.Index":
+        if self.compaction_cache is None:
+            self.compaction_cache = compactions.load_index(self.paths.behold_state_dir, now=self.as_of)
+        return self.compaction_cache
     #: The reporter cache, when it is enabled for this run. ``None`` means there is no
     #: cache to join against — the P-11 field then says so instead of guessing.
     runtime_cache: Any = None
@@ -505,6 +516,8 @@ def build_lane(agent: dict[str, Any], ctx: Context) -> BuiltLane:
 
     lane = BuiltLane(pane_id, workspace_id, tab_id, True, None, ident, fields, handles)
     lane.source_timings = {k: round(v[-1], 3) for k, v in ctx.timings.items() if v}
+
+    _fill_compactions(fields, ctx, name, pane_id, ident)
 
     if view is None:
         for key in _PATH_DERIVED_KEYS:
@@ -810,6 +823,7 @@ _ALL_FIELD_KEYS = (
     "G-1", "G-2", "G-3", "G-4", "D-1", "D-2", "C-1", "C-2",
     "E-1", "E-2", "S-1", "S-2", "S-3", "S-4",
     "J-1", "J-2", "J-3", "B-1", "B-2", "L-1",
+    "K-1", "K-2",
 )
 
 _PATH_DERIVED_KEYS = (
@@ -1467,6 +1481,52 @@ def _fill_dagr_beads(fields: dict[str, F.Field], ctx: Context, ident: identity.I
                                privacy=1, observed_at=ctx.as_of_iso,
                                note="labels scope the project only; owner/label/prompt-text joins are rejected"))
     _add(fields, F.withheld("B-2", "bead description/notes are class 2; ids and counts only"))
+
+
+K1_METHOD = ("the lane's compaction records in the store: matched by lane name, or for a record without a lane "
+             "by its pane or its verified session; back-to-back and thrash derived within each session; newest two shown")
+K2_METHOD = ("every compaction record for the lane in the store, newest first, capped; back-to-back and "
+             "thrash derived within each session")
+K2_NOT_REQUESTED = "not requested: name K-2 in --fields, or pass --full (the full history is opt-in)"
+
+
+def _unjoined_reason(ident: identity.Identity) -> str:
+    return ("the lane's session is not validated in this run (identity %s), and backfilled compactions join a lane "
+            "only through its validated session; name P-4 in --fields, or use the default roster" % ident.state)
+
+
+def _fill_compactions(fields: dict[str, F.Field], ctx: Context, name: str | None,
+                      pane_id: str | None, ident: identity.Identity) -> None:
+    """K-1 and K-2 from the durable compaction store, read without any session file. A backfilled record joins
+    the lane only through a session this run validated, so a lane with no name match and no validated session
+    is unknown, not absent."""
+    index = ctx.compaction_index()
+    src = index.store_dir or "behold state directory (not set for this run)"
+    session_id = ident.trusted_session_id
+    events = (compactions.lane_events(index.events, name=name, pane=pane_id, session_id=session_id)
+              if index.store_dir else [])
+    unjoined = None if (events or session_id) else _unjoined_reason(ident)
+    if index.store_dir is None:
+        _add(fields, F.unknown("K-1", "no behold state directory for this run, so the compaction store is not read",
+                               source=src))
+    elif index.error is not None:
+        _add(fields, F.error("K-1", f"the compaction store is unreadable: {index.error}", source=src))
+    elif not events and unjoined:
+        _add(fields, F.unknown("K-1", unjoined, source=src))
+    elif not events:
+        _add(fields, F.absent("K-1", "no compaction recorded for this lane in the store", source=src))
+    else:
+        _add(fields, F.derived("K-1", compactions.summary_view(events), method=K1_METHOD, source=src))
+    if not ctx.compactions_full:
+        _add(fields, F.absent("K-2", K2_NOT_REQUESTED, source=src))
+    elif index.store_dir is None or index.error is not None:
+        _add(fields, F.unknown("K-2", "the compaction store is not read in this run", source=src))
+    elif not events and unjoined:
+        _add(fields, F.unknown("K-2", unjoined, source=src))
+    elif not events:
+        _add(fields, F.absent("K-2", "no compaction recorded for this lane in the store", source=src))
+    else:
+        _add(fields, F.derived("K-2", compactions.full_view(events), method=K2_METHOD, source=src))
 
 
 def _fill_state_only(fields: dict[str, F.Field], ctx: Context, ident: identity.Identity,

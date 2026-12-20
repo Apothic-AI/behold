@@ -19,6 +19,8 @@ not the field contract:
 * the first roster's behaviour is documented: it publishes the map, the lanes pick it up
   on their next tick, and the observation reaches the **next** roster run.
 
+**V14 is the compaction history (swarm-zetyy).** Two lane fields are new, `K-1` and `K-2`, and both come from the durable compaction store rather than a session file. `K-1` is always present: the lane's newest two compactions, newest first, each with the trigger reason, the tokens before and after the fold, the window and utilisation, the interval since the previous compaction in the same session, and the `back_to_back` flag; the lane's `thrash` flag sits beside them. `K-2` is the full history and is opt-in (name `K-2` in `--fields`, or pass `--full`). The count change is in the identity section: **63 lane/global ids** and **67 unique ids**.
+
 **V13 is the pane-content hash (swarm-5iz6).** One new lane field, `H-7`, and a count
 change that follows from it: **61 lane/global ids** (**60 per-lane** plus the global-only
 `M-4`), **65 unique ids** with the four workspace-only `W-1`..`W-4`. `H-7` is
@@ -375,14 +377,14 @@ in `behold.lanes.by_field_state`.
 
 ## Identity count (re-derived, not hand-kept)
 
-There are **61 lane/global field ids**: **60 per-lane** ids plus `M-4`, which is
+There are **63 lane/global field ids**: **62 per-lane** ids plus `M-4`, which is
 global-only and never a lane field. The document also carries **4 workspace-only** ids
-(`W-1`..`W-4`) in the top-level `workspaces` block, for **65 unique ids** in total. Those
+(`W-1`..`W-4`) in the top-level `workspaces` block, for **67 unique ids** in total. Those
 four are deliberately outside the lane id lists, because a workspace with no agent pane has
 no lane to carry them. The two code-side lists agree exactly and are the source of truth:
 
-* `behold/lane.py::_ALL_FIELD_KEYS` — the 60 ids a lane must carry;
-* `behold/render.py::FIELD_IDS` — the same 60 ids, in render order (returned by
+* `behold/lane.py::_ALL_FIELD_KEYS` — the 62 ids a lane must carry;
+* `behold/render.py::FIELD_IDS` — the same 62 ids, in render order (returned by
   `field_order()`; it is the projection allowlist, and `W-*` is not projectable);
 * `behold/cli.py` `Runner.document()` — emits `global["M-4"]` **once**, outside the lane
   list.
@@ -523,6 +525,13 @@ alongside the jj workspace, and the two records describe different objects. A pl
 worktree in a colocated repo publishes **no** jj tokens: jj does not see it, so it is a git
 worktree only. `R-5` is workspace-scoped, so a lane in a subdirectory of a jj workspace is
 recognised from the tokens even when its cwd has no `.jj`.
+
+## compaction history (K, swarm-zetyy)
+
+| # | Field | Output key | Priv | State here | Source / method | Gate |
+|---|---|---|---|---|---|---|
+| K-1 | the lane's newest two compactions, with flags | `K-1` | 0 | D / absent / U | the durable store `behold/compactions/*.jsonl`, matched by lane name (or, for a record with no lane, by its pane or the lane's verified session; a lane whose session this run did not validate and that has no name match is `unknown`, not `absent`); `shown` newest first with `interval_since_previous_s`, `refill_fraction`, `back_to_back`; `thrash` is three compactions in a row in one session with both pairs back-to-back. Thresholds: `short_interval_s` 300, `refill_back_to_back` 0.10 | — |
+| K-2 | the full compaction history | `K-2` | 0 | opt-in / D / absent | the same store, every event for the lane, newest first, capped at 1000; present only when named in `--fields` or with `--full` | — |
 
 ## workspace inventory (not lane fields)
 
